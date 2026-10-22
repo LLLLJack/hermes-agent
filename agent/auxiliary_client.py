@@ -3872,7 +3872,7 @@ def _refresh_vertex_credentials() -> bool:
     """Mirrors run_agent's Vertex refresh; the cache key ignores the rotating bearer, so
     without the eviction that follows, a ~1h-expired aux Vertex client 401s forever."""
     from agent.vertex_adapter import get_vertex_config
-    token, base_url = get_vertex_config()
+    token, base_url = get_vertex_config(force_refresh=True)
     return bool(isinstance(token, str) and token.strip() and isinstance(base_url, str) and base_url.strip())
 
 

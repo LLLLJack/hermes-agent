@@ -33,6 +33,7 @@ PROVIDER_STREAM_EMPTY_FRAME_ERROR_CODE = "provider_stream_empty_frame"
 
 class FailoverReason(enum.Enum):
     """Why an API call failed — determines recovery strategy."""
+    quota_policy = "quota_policy"
     auth = "auth"                        # Transient auth (401/403) — refresh/rotate
     auth_permanent = "auth_permanent"    # Auth failed after refresh — abort
     billing = "billing"                  # 402 or confirmed credit exhaustion — rotate immediately

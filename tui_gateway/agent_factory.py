@@ -136,11 +136,15 @@ def _stored_session_runtime_overrides(row: dict | None) -> dict:
     if room_plumbing or (_row_follows_profile(row) and not composer_profile_matches):
         return {}
     overrides: dict = {}
-    model = str(row.get("model") or model_config.get("model") or "").strip()
+    model = str(model_config.get("model") or row.get("model") or "").strip()
     # Canonical route reader shared with CLI --resume: nested ``gateway_runtime`` (the route the messaging
     # gateway last ran) before the TUI's top-level keys, then a routable ``billing_provider`` (#125942).
     from hermes_state import SessionDB
     route = SessionDB.session_gateway_runtime(row)
+    # A deliberate Web/TUI selection is one atomic snapshot. An older messaging
+    # turn may have updated gateway_runtime after that selection was saved.
+    if model_config.get("model") and model_config.get("provider"):
+        route = {key: model_config[key] for key in ("provider", "base_url", "api_mode") if model_config.get(key)}
     provider, base_url, api_mode = (str(route.get(k) or "").strip() for k in ("provider", "base_url", "api_mode"))
     service_tier = str(model_config.get("service_tier") or "").strip()
     reasoning_config = model_config.get("reasoning_config")
