@@ -1006,7 +1006,7 @@ class SessionStore(
                 sid, self._compression_tip_for_session_id(sid),
                 self._is_session_ended_in_db(sid) and self._local_receipt_target(observed) is None
                 and not self._api_bound(observed),
-                self._route_reset_reason(observed),
+                self._route_reset_reason(observed, allow_time_reset=touch_activity),
             )
         # Phase 2 (lock): apply the decisions to _entries.
         decision = self._apply_route_checks(session_key, checks, force_new, touch_activity, now, source)

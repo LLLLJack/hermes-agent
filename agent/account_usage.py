@@ -313,9 +313,9 @@ def _plural(count: int) -> str:
 
 
 def _fetch_codex_account_usage(
-    base_url: Optional[str] = None, api_key: Optional[str] = None,
+    base_url: Optional[str] = None, api_key: Optional[str] = None, *, timeout: float = 15.0,
 ) -> Optional[AccountUsageSnapshot]:
-    return _fetch_codex_account_usage_impl(base_url, api_key, read_only=False)
+    return _fetch_codex_account_usage_impl(base_url, api_key, read_only=False, timeout=timeout)
 
 
 def _fetch_codex_account_usage_read_only(
@@ -329,12 +329,12 @@ def _fetch_codex_account_usage_read_only(
 
 
 def _fetch_codex_account_usage_impl(
-    base_url: Optional[str] = None, api_key: Optional[str] = None, *, read_only: bool = False,
+    base_url: Optional[str] = None, api_key: Optional[str] = None, *, read_only: bool = False, timeout: float = 15.0,
 ) -> Optional[AccountUsageSnapshot]:
     token, resolved_base_url, account_id = _resolve_codex_usage_credentials(base_url, api_key)
     try:
         payload = _get_json(
-            _codex_backend_urls(resolved_base_url)[0], _codex_headers(token, account_id), timeout=15.0,
+            _codex_backend_urls(resolved_base_url)[0], _codex_headers(token, account_id), timeout=timeout,
         )
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code != 401:
@@ -346,7 +346,7 @@ def _fetch_codex_account_usage_impl(
             base_url, api_key, force_refresh=True,
         )
         payload = _get_json(
-            _codex_backend_urls(resolved_base_url)[0], _codex_headers(token, account_id), timeout=15.0,
+            _codex_backend_urls(resolved_base_url)[0], _codex_headers(token, account_id), timeout=timeout,
         )
     rate_limit = payload.get("rate_limit") or {}
     windows = _usage_windows(rate_limit, _codex_window_labels(rate_limit), "used_percent", "reset_at")

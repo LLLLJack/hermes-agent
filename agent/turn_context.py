@@ -668,9 +668,13 @@ _PER_TURN_RESET_STATE: tuple[tuple[str, Any], ...] = (
     ("_reused_response_text", None),
     ("_mute_post_response", False), ("_unicode_sanitization_passes", 0),
     ("_tool_guardrail_halt_decision", None),
+    ("_stalled_read_fallback_attempted", False),
+    ("_repeated_staging_fallback_attempted", False),
+    ("_missing_request_fallback_attempted", False),
     ("_harness_metrics_turn", None),
     ("_iteration_budget_warning_injected", False),
     ("_run_budget_wrapup_injected", False), ("_verification_stop_nudges", 0),
+    ("_fallback_artifact_completion_attempts", 0), ("_fallback_artifact_unfinished", False),
     ("_pre_verify_nudges", 0), ("_lsp_turn_end_notes", 0),
 )
 

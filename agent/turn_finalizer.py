@@ -26,7 +26,7 @@ from agent.served_model import result_model_fields
 # Verification-continuation nudges (verify-on-stop / pre_verify) must be stripped from
 # returned/live history to avoid role-alternation breaks; the assistant response is
 # real content and is not flagged. (#65919)
-_VERIFICATION_CONTINUATION_FLAGS = ("_verification_stop_synthetic", "_pre_verify_synthetic")
+_VERIFICATION_CONTINUATION_FLAGS = ("_verification_stop_synthetic", "_pre_verify_synthetic", "_fallback_artifact_synthetic")
 
 _SENTENCE_END = {".", "!", "?", "。", "！", "？", "`", ")"}
 
@@ -713,6 +713,10 @@ def finalize_turn(
 
     # Sibling producers (``turn_recovery``, ``codex_runtime``) return ``completed=False`` for an
     # interrupted turn; the gateway stream gate and the API run status rely on that contract.
+    if getattr(agent, "_fallback_artifact_unfinished", False):
+        failed = True
+        _turn_exit_reason = "fallback_artifact_incomplete"
+
     completed = (
         final_response is not None
         and not failed
@@ -858,6 +862,9 @@ def finalize_turn(
     # Persistence failures already set failed=True; also stamp `error` so the gateway
     # surfaces status="error" (desktop can toast) instead of a quiet complete frame, plus
     # the machine-readable cause 'session_persistence_failed:<locked|compression|...>'.
+    if getattr(agent, "_fallback_artifact_unfinished", False):
+        result["error"] = "Requested file deliverable was not completed after provider fallback."
+        result["failure_reason"] = "fallback_artifact_incomplete"
     if failed and str(_turn_exit_reason) == "session_persistence_failed":
         from hermes_constants import profile_cli_selector
 

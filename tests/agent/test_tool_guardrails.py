@@ -68,7 +68,7 @@ def test_config_parses_nested_warn_and_hard_stop_thresholds():
 def test_gateway_platform_defaults_to_hard_stop_without_changing_interactive_defaults():
     interactive_configs = [
         ToolCallGuardrailConfig.from_mapping({}, platform=platform)
-        for platform in ("cli", "tui", "desktop", "acp")
+        for platform in ("cli", "tui", "desktop", "acp", "reading-web")
     ]
     telegram_cfg = ToolCallGuardrailConfig.from_mapping({}, platform="telegram")
     cron_cfg = ToolCallGuardrailConfig.from_mapping({}, platform="cron")
@@ -506,3 +506,18 @@ def test_rate_limited_retry_is_not_a_replay_but_stays_bounded(result, throttled,
             break
     else:
         raise AssertionError("a permanently failing endpoint must still halt or block")
+
+
+def test_agent_web_read_stall_uses_warning_only_fallback():
+    cfg = ToolCallGuardrailConfig.from_mapping(
+        {"warnings_enabled": True, "hard_stop_enabled": False}, platform="reading-web"
+    )
+    controller = ToolCallGuardrailController(cfg)
+    import json
+    payload = json.dumps({"status": "stalled_path", "path": "/tmp/source.txt", "version": [1, 2, 3]})
+    for _ in range(3):
+        decision = controller.after_call("read_file", {"path": "/tmp/source.txt"}, payload)
+    assert not decision.should_halt
+    assert controller.stalled_read_recovery_requested
+    assert ToolCallGuardrailConfig.from_mapping({"hard_stop_enabled": True}, platform="reading-web").hard_stop_enabled
+    assert ToolCallGuardrailConfig.from_mapping({}, platform="cron").hard_stop_enabled

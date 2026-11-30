@@ -384,10 +384,21 @@ class GatewayTurnPrepareMixin:
             # provider until the user deletes it — the exact live-report shape (#89497 / #94818).
             config = dict(row.model_config)
             gateway_runtime = dict(config.get("gateway_runtime") or {})
-            if row.model == model and all(gateway_runtime.get(k) == v for k, v in runtime.items()):
+            # A top-level model+provider pair is an intentional persisted runtime snapshot
+            # (for example a newer Agent Web /model switch). An older concurrent Gateway turn
+            # must not tear that pair by writing only its stale model into the denormalized
+            # sessions.model column. Keep the selected snapshot authoritative while still
+            # recording this turn's actual runtime under gateway_runtime.
+            selected_model = str(config.get("model") or "").strip()
+            selected_provider = str(config.get("provider") or "").strip()
+            actual_provider = str(runtime.get("provider") or "").strip()
+            model_to_persist = model
+            if selected_model and selected_provider and (selected_model != model or selected_provider != actual_provider):
+                model_to_persist = selected_model
+            if row.model == model_to_persist and all(gateway_runtime.get(k) == v for k, v in runtime.items()):
                 return
             config["gateway_runtime"] = runtime
-            store.sessions.replace_session_config(session_id, ReplaceSessionConfig(model_config=config, model=model))
+            store.sessions.replace_session_config(session_id, ReplaceSessionConfig(model_config=config, model=model_to_persist))
         except Exception:
             logger.debug("Failed to sync gateway session model metadata", exc_info=True)
 
@@ -583,9 +594,29 @@ class GatewayTurnPrepareMixin:
 
     async def _hmwa_deliver_auto_reset_notice(self, session_entry, source, turn_sidecar_notes):
         """Stage the auto-reset sidecar note for the agent and notify the user (policy-gated)."""
-        from gateway.run import _AUTO_RESET_CONTEXT_NOTES
-        reset_reason = getattr(session_entry, 'auto_reset_reason', None) or 'suspended'
-        context_note = _AUTO_RESET_CONTEXT_NOTES.get(reset_reason, _AUTO_RESET_CONTEXT_NOTES["suspended"])
+        # Upstream removed idle/daily rotation and later narrowed this map to suspended only.
+        # The VPS compatibility rollover restored in r33 needs reason-specific notes so a fresh
+        # agent never mistakes an idle/daily boundary for a stopped session.
+        context_notes = {
+            "suspended": (
+                "[System note: The user's previous session was stopped and suspended. "
+                "This is a fresh conversation with no prior context.]"
+            ),
+            "daily": (
+                "[System note: The user's session was automatically reset by the daily schedule. "
+                "This is a fresh conversation with no prior context.]"
+            ),
+            "resume_pending_expired": (
+                "[System note: The previous gateway session could not be recovered after a restart "
+                "(API recovery timed out). This is a fresh conversation — use /resume to restore history if needed.]"
+            ),
+            "idle": (
+                "[System note: The user's previous session expired due to inactivity. "
+                "This is a fresh conversation with no prior context.]"
+            ),
+        }
+        reset_reason = getattr(session_entry, "auto_reset_reason", None) or "idle"
+        context_note = context_notes.get(reset_reason, context_notes["idle"])
         # Long-lived channels: point the agent at the prior same-channel session for session_search.
         try:
             # Returns None (appends nothing) for other platforms or when there's no prior activity to
@@ -599,10 +630,37 @@ class GatewayTurnPrepareMixin:
 
         try:
             from gateway.bot_peer_notices import automatic_notices_allowed
-            should_notify = reset_reason == "suspended" and automatic_notices_allowed(source)
+            policy = getattr(self.session_store.config, "session_reset_policy", None)
+            platform_name = source.platform.value if source.platform else ""
+            # Stopped/recovery-expired sessions always explain the boundary. Idle/daily resets only
+            # notify when the prior conversation had activity and notifications remain enabled.
+            should_notify = automatic_notices_allowed(source) and (
+                reset_reason in {"suspended", "resume_pending_expired"} or bool(
+                    policy
+                    and policy.notify
+                    and getattr(session_entry, "reset_had_activity", False)
+                    and platform_name not in policy.notify_exclude_platforms
+                )
+            )
             adapter = self._delivery_adapter_for(source) if should_notify else None
             if adapter:
-                notice = t("gateway.session.auto_reset_notice")
+                if reset_reason == "suspended":
+                    reason_text = "previous session was stopped or interrupted"
+                elif reset_reason == "resume_pending_expired":
+                    reason_text = "gateway restart recovery timed out"
+                elif reset_reason == "daily":
+                    reason_text = f"daily schedule at {policy.at_hour}:00"
+                else:
+                    idle_minutes = int(getattr(policy, "idle_minutes", 1440))
+                    hours, mins = divmod(idle_minutes, 60)
+                    duration = f"{hours}h" if not mins else f"{hours}h {mins}m" if hours else f"{mins}m"
+                    reason_text = f"inactive for {duration}"
+                notice = (
+                    f"◐ Session automatically reset ({reason_text}). "
+                    "Conversation history cleared.\n"
+                    "Use /resume to browse and restore a previous session.\n"
+                    "Adjust reset timing in config.yaml under session_reset."
+                )
                 with suppress(Exception):
                     session_info = await asyncio.to_thread(self._reset_notice_session_info, source)
                     if session_info:

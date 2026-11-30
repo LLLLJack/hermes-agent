@@ -302,6 +302,16 @@ def finish_text_response(
 
     final_response = agent._strip_think_blocks(final_response).strip()
 
+    # AGY occasionally reports the current request was cut off even though it is in
+    # the outgoing transcript. Do not settle that false clean-stop as the user's answer.
+    from agent.missing_request_recovery import recover_missing_request_reply
+    if finish_reason == "stop" and not _promoted and recover_missing_request_reply(
+        agent, final_response, user_message, api_messages
+    ):
+        final_response = None
+        agent._session_messages = messages
+        return _verdict("continue")
+
     # A provider may end a degenerate loop normally with finish_reason="stop" instead of
     # exhausting its output cap (#100716). Check every completed visible text response before
     # any verify/kanban interim emission or durable transcript write.
@@ -374,12 +384,29 @@ def finish_text_response(
         conversation_history=conversation_history,
         pending_verification_response=_pending_verification_response,
         pending_verification_response_previewed=_pending_verification_response_previewed,
+        user_message=user_message,
     )
     _pending_verification_response = _sg.pending_verification_response
     _pending_verification_response_previewed = _sg.pending_verification_response_previewed
     if _sg.continue_turn:
         final_response = None
         return _verdict("continue")
+
+    # One recovery was already attempted. A second progress-only stop is *not*
+    # a completed artifact task, even though the provider returned finish=stop.
+    from agent.fallback_artifact_completion import progress_only_artifact_stop, INCOMPLETE_NOTICE
+    if (
+        getattr(agent, "_fallback_artifact_completion_attempts", 0)
+        and getattr(agent, "_provider_fallback_active", False)
+        and progress_only_artifact_stop(user_message, final_response)
+    ):
+        agent._fallback_artifact_unfinished = True
+        final_response = final_response.rstrip() + "\n\n" + INCOMPLETE_NOTICE
+        final_msg["content"] = final_response
+        logger.warning(
+            "Fallback artifact stop gate: recovery exhausted without deliverable (session=%s)",
+            getattr(agent, "session_id", None),
+        )
 
     # Plugins rewrite the reply BEFORE it is appended and flushed: SQLite treats a non-blank
     # assistant row as settled, so a transform after this write would reach the user but never

@@ -234,9 +234,38 @@ def _strip_request_images_and_retry(agent: Any, api_messages: Any) -> bool:
     return False
 
 
+def _strip_workbuddy_history_images(agent, messages, api_messages, current_turn_user_idx) -> bool:
+    """Recover a text-only turn from WorkBuddy rejecting replayed images."""
+    if current_turn_user_idx is None or not 0 <= current_turn_user_idx < len(messages):
+        return False
+    current = messages[current_turn_user_idx]
+    text = current.get("content")
+    if current.get("role") != "user" or not isinstance(text, str) or not text.strip():
+        return False
+
+    from agent.image_routing import split_image_notes
+
+    if split_image_notes(text)[1] or any(line.startswith("@image:") for line in text.splitlines()):
+        return False
+
+    # The wire list can have a system prefix or canonicalized history.
+    latest_user = next(
+        (i for i in range(len(api_messages) - 1, -1, -1) if api_messages[i].get("role") == "user"),
+        0,
+    )
+    if _messages_carry_images(api_messages[latest_user:]):
+        return False
+    history = api_messages[:latest_user]
+    if not _strip_images_from_messages(history):
+        return False
+    api_messages[:latest_user] = history
+    logger.info("%sWorkBuddy rejected historical images; retrying with those images omitted.", agent.log_prefix)
+    return True
+
+
 def recover_before_classification(
     agent: Any, api_error: Exception, *, messages: list[dict[str, Any]], api_messages: Any,
-    api_kwargs: Any, active_system_prompt: Any,
+    api_kwargs: Any, active_system_prompt: Any, current_turn_user_idx: Optional[int] = None,
 ) -> tuple[bool, Any]:
     """Recovery branches that run BEFORE ``classify_api_error``: UnicodeEncodeError
     sanitization, Anthropic fast mode with no capacity (drop ``speed`` for that model),
@@ -272,6 +301,15 @@ def recover_before_classification(
     _err_status = getattr(api_error, "status_code", None)
     # 4xx-only gate: 5xx/timeouts are transient and take the retry path.
     _status_ok = _err_status is None or (400 <= int(_err_status) < 500)
+    if (
+        _status_ok
+        and "workbuddy: please start a new conversation, replace the image, and try again" in _err_body.lower()
+        and getattr(agent, "provider", None) == "workbuddy-cn-magpie"
+        and not (getattr(agent, "_current_streamed_assistant_text", "") or "").strip()
+        and isinstance(api_messages, list)
+        and _strip_workbuddy_history_images(agent, messages, api_messages, current_turn_user_idx)
+    ):
+        return True, active_system_prompt
     # Guarded PER MODEL, not by a turn-global flag: in a fallback chain the next model can reject
     # images too, and a turn-wide flag would skip its recovery and fail the turn.
     _model_key = _provider_model_key(agent)

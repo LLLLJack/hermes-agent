@@ -977,6 +977,19 @@ def restore_primary_runtime(agent) -> bool:
     rt = agent._primary_runtime
     primary_provider = str((rt or {}).get("provider") or "").strip().lower()
     primary_model = str((rt or {}).get("model") or "").strip()
+    if primary_provider == "openai-codex" and primary_model:
+        try:
+            from agent.codex_quota_guard import route_decision
+            quota = route_decision(
+                agent, primary_provider, primary_model,
+                base_url=str((rt or {}).get("base_url") or "").strip() or None,
+                api_key=None,
+            )
+            if quota.blocked:
+                logger.info("Primary restore held by Codex quota guard: %s", quota.reason)
+                return False
+        except Exception:
+            logger.debug("Codex quota guard failed during primary restore; fail-open", exc_info=True)
     from agent.fallback_cooldown import _is_entitlement_rejected
     from hermes_cli.chat_catalog import is_known_non_chat_model
     if primary_model and (
@@ -1900,14 +1913,12 @@ def _finish_switch(agent, new_provider, old_norm, new_norm) -> None:
     agent._provider_fallback_route = None
     agent._fallback_index = 0
     agent._credential_pool_revert_id = None
-    # On a deliberate provider swap, prune fallback entries targeting the OLD or NEW primary;
-    # otherwise a failed turn silently re-activates the provider the user just rejected.
-    fallback_chain = list(getattr(agent, "_fallback_chain", []) or [])
-    if old_norm and new_norm and old_norm != new_norm:
-        fallback_chain = [
-            entry for entry in fallback_chain
-            if (entry.get("provider") or "").strip().lower() not in {old_norm, new_norm}
-        ]
+    configured = getattr(agent, "_configured_fallback_chain", None)
+    if configured is None:
+        # Compatibility for agents created by older embeddings/tests. Preserve their
+        # current chain rather than inventing configuration that was never supplied.
+        configured = list(getattr(agent, "_fallback_chain", []) or [])
+    fallback_chain = [dict(entry) for entry in configured if isinstance(entry, dict)]
     agent._fallback_chain = fallback_chain
     agent._fallback_model = fallback_chain[0] if fallback_chain else None
     # Apply the switched-to provider's request_overrides (custom_providers extra_body).

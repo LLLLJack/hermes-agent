@@ -82,7 +82,7 @@ def handle_api_error(
 
     _recovered, active_system_prompt = recover_before_classification(
         agent, api_error, messages=messages, api_messages=api_messages, api_kwargs=api_kwargs,
-        active_system_prompt=active_system_prompt,
+        active_system_prompt=active_system_prompt, current_turn_user_idx=current_turn_user_idx,
     )
     if _recovered:
         return _verdict("continue")

@@ -448,10 +448,23 @@ def _sanitize_message(
                 keys.append("extra_content")
             key = coalesce_tool_call_id(tc) if mistral_tool_ids else ""
             mapped = _mistral_tool_id(key) if key else None
-            if keys or (mapped is not None and mapped != tc.get("id")):
+            missing_gemini_signature = (
+                not strip_extra_content and msg.get("role") == "assistant"
+                and isinstance(tc.get("function"), dict)
+                and not _has_replayable_thought_signature(tc.get("extra_content"))
+            )
+            if keys or missing_gemini_signature or (mapped is not None and mapped != tc.get("id")):
                 if copied_tool_calls is None:
                     copied_tool_calls = list(tool_calls)
                 copied_tool_calls[tc_idx] = {k: v for k, v in tc.items() if k not in keys}
+                if missing_gemini_signature:
+                    extra = copied_tool_calls[tc_idx].get("extra_content")
+                    extra = dict(extra) if isinstance(extra, dict) else {}
+                    google = extra.get("google")
+                    google = dict(google) if isinstance(google, dict) else {}
+                    google["thought_signature"] = "skip_thought_signature_validator"
+                    extra["google"] = google
+                    copied_tool_calls[tc_idx]["extra_content"] = extra
                 if mapped is not None:
                     copied_tool_calls[tc_idx]["id"] = mapped
         if copied_tool_calls is not None:

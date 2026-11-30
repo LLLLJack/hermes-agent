@@ -397,6 +397,40 @@ def persist_home_channel(home: HomeChannel, *, enabled_if_new: bool = False) -> 
 
 
 @dataclass
+class SessionResetPolicy:
+    """Local compatibility policy for user-activity-bound conversation rollover.
+
+    Upstream Hermes no longer rotates conversations by time. The VPS deployment deliberately
+    keeps its long-standing top-level session_reset policy, but evaluates it only when a real
+    user message next resolves the route (never from a background timer).
+    """
+    mode: str = "none"
+    at_hour: int = 4  # 0-23, local time
+    idle_minutes: int = 1440
+    notify: bool = True  # Notify the user when auto-reset occurs
+    notify_exclude_platforms: tuple = ("api_server", "webhook")
+    bg_process_max_age_hours: int = 24
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {**asdict(self), "notify_exclude_platforms": list(self.notify_exclude_platforms)}
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "SessionResetPolicy":
+        data = _coerce_dict(data)
+        exclude = data.get("notify_exclude_platforms")
+        # Missing keys and explicit YAML nulls both take the field default.
+        plain = {
+            f.name: f.default if data.get(f.name) is None else data[f.name]
+            for f in fields(cls) if f.name not in ("notify", "notify_exclude_platforms")
+        }
+        return cls(
+            notify=_coerce_bool(data.get("notify"), True),
+            notify_exclude_platforms=tuple(exclude) if exclude is not None else ("api_server", "webhook"),
+            **plain,
+        )
+
+
+@dataclass
 class ChannelOverride:
     """Per-channel reply policy/model/provider/system_prompt override (``platforms.<name>.channel_overrides[channel_id]``)."""
     model: Optional[str] = None
@@ -629,6 +663,7 @@ _TOPLEVEL_BOOL_DEFAULTS = {
 class GatewayConfig:
     """Main gateway configuration: platform connections, session policies, delivery settings."""
     platforms: dict[Platform, PlatformConfig] = field(default_factory=dict)
+    session_reset_policy: SessionResetPolicy = field(default_factory=SessionResetPolicy)
     reset_triggers: list[str] = field(default_factory=lambda: ["/new", "/reset"])
     quick_commands: dict[str, Any] = field(default_factory=dict)  # slash commands that bypass the agent loop
     sessions_dir: Path = field(default_factory=lambda: get_hermes_home() / "sessions")
@@ -734,6 +769,7 @@ class GatewayConfig:
     def to_dict(self) -> dict[str, Any]:
         return {
             "platforms": {p.value: c.to_dict() for p, c in self.platforms.items()},
+            "session_reset": self.session_reset_policy.to_dict(),
             "reset_triggers": self.reset_triggers,
             "quick_commands": self.quick_commands,
             "sessions_dir": str(self.sessions_dir),
@@ -820,6 +856,7 @@ class GatewayConfig:
 
         return cls(
             platforms=by_platform("platforms", PlatformConfig.from_dict, dicts_only=True),
+            session_reset_policy=SessionResetPolicy.from_dict(data.get("session_reset", {})),
             reset_triggers=data.get("reset_triggers", ["/new", "/reset"]),
             quick_commands=_coerce_dict(data.get("quick_commands", {})),
             sessions_dir=Path(data["sessions_dir"]) if "sessions_dir" in data else get_hermes_home() / "sessions",

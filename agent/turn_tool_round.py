@@ -200,6 +200,13 @@ def run_tool_round(
                     agent.stream_delta_callback(None)
         return _verdict("break")
 
+    # A read-only stall is not an API failure. In warning-only mode make one
+    # bounded handoff using the existing configured route and canonical history.
+    # Never reset general tool caps or replay the completed batch.
+    recover_stalled_read(agent, effective_task_id)
+    from agent.repeated_staging_recovery import recover_repeated_staging
+    recover_repeated_staging(agent, messages)
+
     # Reset per-turn retry counters so one truncation can't poison the turn.
     truncated_tool_call_retries = 0
     # Defer the paragraph break: _fire_stream_delta() prepends one "\n\n" when real
@@ -239,6 +246,32 @@ def run_tool_round(
     # the gateway kills the session before the next activity touch fires (#69559, #69131).
     agent._touch_activity(f"tool results posted, continuing iteration #{api_call_count}")
     return _verdict("continue")
+
+
+def recover_stalled_read(agent: Any, effective_task_id: str) -> bool:
+    """One automatic replan/fallback per turn; leave explicit hard stops intact."""
+    controller = agent._tool_guardrails
+    if not getattr(controller, "stalled_read_recovery_requested", False):
+        return False
+    controller.stalled_read_recovery_requested = False
+    if (getattr(agent, "_stalled_read_fallback_attempted", False)
+            or getattr(agent, "_interrupt_requested", False)):
+        return False
+    agent._stalled_read_fallback_attempted = True
+    if not agent._has_pending_fallback():
+        return False
+    from agent.error_classifier import FailoverReason
+    if not agent._try_activate_fallback(reason=FailoverReason.tool_loop_stalled):
+        return False
+    # A different model may legitimately need to recover an earlier full read.
+    # Only release dedup for this task; do not touch write safety or loop caps.
+    from tools.file_tools_read_tracking import reset_file_dedup
+    with suppress(Exception):
+        reset_file_dedup(effective_task_id)
+    logger.info("Read-only tool loop recovered by configured fallback: model=%s provider=%s",
+                agent.model, agent.provider)
+    agent._emit_diagnostic_status("⚠️ Repeated file reads stalled; switching model to continue the task.")
+    return True
 
 
 def stage_tool_call_message(

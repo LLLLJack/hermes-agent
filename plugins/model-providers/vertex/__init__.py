@@ -22,6 +22,8 @@ class VertexProfile(ProviderProfile):
         raw = build_gemini_thinking_config(context.get("model") or "", context.get("reasoning_config"))
         raw = gemini_top_thinking_level(context.get("model"), context.get("reasoning_config"), raw) if raw else raw
         thinking_config = snake_case_gemini_thinking_config(raw) if raw else None
+        if thinking_config:
+            thinking_config["include_thoughts"] = False
         return {"extra_body": {"google": {"thinking_config": thinking_config}}} if thinking_config else {}
 
 

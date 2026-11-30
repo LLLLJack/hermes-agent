@@ -145,6 +145,9 @@ def _stored_session_runtime_overrides(row: dict | None) -> dict:
     model, route = resume_route(model_config, model=row.get("model"), billing_provider=row.get("billing_provider"),
                                 billing_base_url=row.get("billing_base_url"))
     provider, base_url, api_mode = (str(value or "").strip() for value in (route.provider, route.base_url, route.api_mode))
+    if model_config.get("model") and model_config.get("provider"):
+        model, route = resume_route({k: v for k, v in model_config.items() if k != "gateway_runtime"})
+        provider, base_url, api_mode = (str(value or "").strip() for value in (route.provider, route.base_url, route.api_mode))
     service_tier = str(model_config.get("service_tier") or "").strip()
     reasoning_config = model_config.get("reasoning_config")
     from hermes_cli.runtime_provider import is_foreign_provider_endpoint

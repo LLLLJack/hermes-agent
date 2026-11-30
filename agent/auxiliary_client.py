@@ -3661,7 +3661,7 @@ def _refresh_vertex_credentials() -> bool:
     """Mirrors run_agent's Vertex refresh; the cache key ignores the rotating bearer, so
     without the eviction that follows, a ~1h-expired aux Vertex client 401s forever."""
     from agent.vertex_adapter import get_vertex_config
-    token, base_url = get_vertex_config()
+    token, base_url = get_vertex_config(force_refresh=True)
     return bool(isinstance(token, str) and token.strip() and isinstance(base_url, str) and base_url.strip())
 
 
@@ -4522,9 +4522,9 @@ def _to_async_client(sync_client, model: str, is_vision: bool = False):
     async_cls = getattr(type(sync_client), "HERMES_ASYNC_CLIENT", None)
     if callable(async_cls):
         return async_cls(sync_client), model
-    # ACP shims (subprocess, not an HTTP pool) are already async-safe and opt out of the wrapper.
-    if _client_declares(sync_client, "HERMES_SKIP_ASYNC_WRAP"):
-        return sync_client, model
+    from agent.auxiliary_external_process import async_process_client
+    if (process_client := async_process_client(sync_client, _AsyncCompletionsAdapter)) is not None:
+        return process_client, model
     sync_base_url = str(sync_client.base_url)
     # A key_cmd/Entra client keeps its credential in the SDK's per-request provider slot, not in
     # ``.api_key`` (which stays ""); rebuilding from the snapshot alone ships NO Authorization

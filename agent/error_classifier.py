@@ -34,6 +34,7 @@ PROVIDER_STREAM_EMPTY_FRAME_ERROR_CODE = "provider_stream_empty_frame"
 
 class FailoverReason(enum.Enum):
     """Why an API call failed — determines recovery strategy."""
+    quota_policy = "quota_policy"
     auth = "auth"                        # Transient auth (401/403) — refresh/rotate
     auth_permanent = "auth_permanent"    # Auth failed after refresh — abort
     billing = "billing"                  # 402 or confirmed credit exhaustion — rotate immediately
@@ -54,6 +55,7 @@ class FailoverReason(enum.Enum):
     content_policy_blocked = "content_policy_blocked"  # Provider safety filter rejected this prompt — deterministic per-request, don't retry unchanged
     guardrail_blocked = "guardrail_blocked"  # Provider-side prompt-injection guardrail (OpenRouter Guardrails) rejected the request payload — account setting, not the key
     model_entitlement = "model_entitlement"  # This account cannot use the requested model — rotate credential (model-scoped), else fall back
+    tool_loop_stalled = "tool_loop_stalled"  # Read-only progress loop; not a transport/credential failure
     incomplete_response = "incomplete_response"  # Codex/Responses turn stuck emitting reasoning only (no answer, no tool call) after replay + nudge — hand to a different provider
     format_error = "format_error"        # 400 bad request — abort or strip + retry
     role_alternation = "role_alternation"  # Strict chat template rejected adjacent same-role messages — merge them for this destination and retry
@@ -1421,6 +1423,16 @@ def _classify_400(c: _Ctx) -> Verdict:
     # prompt_cache_retention ~20% of the time): transient, retry identical request.
     if _is_server_injected_param_rejection(msg, c.provider_slug):
         return _V_SERVER_ERROR
+    # The official AGY adapter has ALREADY denied this native tool attempt. It is not
+    # malformed Hermes tool-call JSON: a different provider can complete the turn.
+    # Keep the denial fail-closed; only alter the post-denial fallback verdict.
+    if (
+        c.provider_slug == "antigravity-cli"
+        and c.error_type == "AntigravityToolProtocolError"
+        and "antigravity cli invalid tool call arguments:" in msg
+        and "official agy attempted a disallowed native tool" in msg
+    ):
+        return _V_FORMAT_ERROR
     if any(p in msg for p in _MALFORMED_TOOL_ARGS_PATTERNS):
         return _V_MALFORMED_TOOL_ARGS
     if any(p in msg for p in _ROLE_ALTERNATION_PATTERNS):

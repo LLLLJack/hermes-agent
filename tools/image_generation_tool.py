@@ -693,7 +693,7 @@ def _declared_controls(provider, controls: Optional[dict[str, Any]]) -> Optional
 def _dispatch_to_plugin_provider(
     prompt: str, aspect_ratio: str, image_url: Optional[str] = None,
     reference_image_urls: Optional[list] = None, upscale: Optional[bool] = None,
-    controls: Optional[dict[str, Any]] = None):
+    controls: Optional[dict[str, Any]] = None, image_size: Optional[str] = None):
     """JSON result from the selected plugin provider, or ``None`` to fall through to in-tree FAL
     (provider unset / ``"fal"`` / ``"nous"``). Providers without ``upscale`` ignore it via ``**kwargs``."""
     configured = _plugin_provider_name()
@@ -720,6 +720,8 @@ def _dispatch_to_plugin_provider(
     try:
         _add_provider_kwargs(kwargs, image_url, reference_image_urls, upscale,
                              model=_read_configured_image_model(), controls=_declared_controls(provider, controls))
+        if image_size is not None:
+            kwargs["image_size"] = image_size
         result = provider.generate(**kwargs)
     except Exception as exc:
         # A TypeError from generate() predating image_url support (third-party plugin not yet
@@ -845,7 +847,9 @@ def _handle_image_generate(args, **kw):
     sources = dict(image_url=image_url, reference_image_urls=reference_image_urls,
                    upscale=upscale if isinstance(upscale, bool) else None)
     controls = {name: args[name] for name in _CREATIVE_CONTROL_PARAMS if name in args}
-    raw = _dispatch_to_plugin_provider(prompt, aspect_ratio, controls=controls or None, **sources)
+    image_size = args.get("image_size")
+    raw = _dispatch_to_plugin_provider(prompt, aspect_ratio, controls=controls or None,
+        image_size=image_size if isinstance(image_size, str) else None, **sources)
     if raw is None:
         raw = _maybe_route_managed_model(prompt, aspect_ratio, controls=controls or None, **sources)
         if raw is not None:
@@ -922,6 +926,11 @@ def _active_image_capabilities() -> dict[str, Any]:
                     info["max_reference_images"] = int(caps["max_reference_images"])
                 # Plugins opt in explicitly; absent = no upscale param.
                 info["supports_upscale"] = bool(caps.get("supports_upscale"))
+                if caps.get("aspect_ratios"):
+                    info["aspect_ratios"] = list(caps["aspect_ratios"])
+                if caps.get("image_sizes"):
+                    info["image_sizes"] = list(caps["image_sizes"])
+                    info["default_image_size"] = str(caps.get("default_image_size") or info["image_sizes"][0])
                 if caps.get("creative_controls"):
                     info["creative_controls"] = list(caps["creative_controls"])
                 if caps.get("source_image_role") == "style":
@@ -1023,6 +1032,16 @@ def _build_dynamic_image_schema() -> dict[str, Any]:
     static_props = IMAGE_GENERATE_SCHEMA["parameters"]["properties"]
     properties: dict[str, Any] = {
         "prompt": static_props["prompt"], "aspect_ratio": static_props["aspect_ratio"]}
+    if info.get("aspect_ratios"):
+        ratios = list(info["aspect_ratios"])
+        properties["aspect_ratio"] = {"type": "string", "enum": ratios,
+            "description": "Exact output aspect ratio supported by the active image model.",
+            "default": "16:9" if "16:9" in ratios else ratios[0]}
+    if info.get("image_sizes"):
+        sizes = list(info["image_sizes"])
+        properties["image_size"] = {"type": "string", "enum": sizes,
+            "description": "Output image resolution tier supported by the active image model.",
+            "default": str(info.get("default_image_size") or sizes[0])}
     style_refs = info.get("source_image_role") == "style"
     if can_edit:
         if style_refs:

@@ -21,6 +21,8 @@ container is hard-capped (``_cap_read_tracker_data``) so long sessions stay smal
 import contextlib
 import contextvars
 import hashlib
+import json
+from hermes_constants import get_hermes_home
 import logging
 import os
 import stat
@@ -78,6 +80,10 @@ _READ_HISTORY_CAP = 500
 _DEDUP_CAP = 1000
 _READ_TIMESTAMPS_CAP = 1000
 _FULL_WRITE_BASELINES_CAP = 1000
+_PATH_PROGRESS_CAP = 128
+_SHORT_FILE_LINES = 200
+_SHORT_FILE_BYTES = 32_768
+_PATH_STALL_AFTER = 6
 _NOT_FOUND_CAP = 500
 _NOT_FOUND_TTL_SECONDS = 60.0  # a path that didn't exist may be created soon
 
@@ -88,7 +94,7 @@ def _task_data(task_id: str) -> dict:
     task_data = _read_tracker.setdefault(task_id, {
         "last_key": None, "consecutive": 0, "read_history": set()})
     for key in ("dedup", "dedup_hits", "read_timestamps", "read_coverage", "full_write_baselines",
-                "blind_patches"):
+                "blind_patches", "path_progress"):
         task_data.setdefault(key, {})
     task_data.setdefault("dedup_generation_reads", set())
     return task_data
@@ -127,6 +133,7 @@ def _cap_read_tracker_data(task_data: dict) -> None:
         ("read_coverage", _READ_TIMESTAMPS_CAP),
         ("full_write_baselines", _FULL_WRITE_BASELINES_CAP),
         ("blind_patches", _FULL_WRITE_BASELINES_CAP),
+        ("path_progress", _PATH_PROGRESS_CAP),
         ("not_found", _NOT_FOUND_CAP)):
         container = task_data.get(key)
         if container is not None and len(container) > cap:
@@ -256,6 +263,8 @@ def reset_file_dedup(task_id: str | None = None):
             if "dedup_hits" in task_data:
                 task_data["dedup_hits"].clear()
             task_data.setdefault("dedup_generation_reads", set()).clear()
+            for entry in task_data.get("path_progress", {}).values():
+                entry["recovery"] = True
         candidates = [(task_data, dict(task_data.get("full_write_baselines", {})))
                       for task_data in targets]
     for task_data, baselines in candidates:
@@ -514,3 +523,76 @@ def _mark_verification_stale(task_id: str, resolved_paths: list[str],
         mark_workspace_edited(session_id=session_id or task_id, cwd=cwd, paths=paths)
     except Exception:
         logger.debug("verification stale marker failed", exc_info=True)
+
+
+def _read_path_version(resolved: str) -> tuple | None:
+    try:
+        st = os.stat(resolved)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _check_path_progress(task_data: dict, resolved: str, version: tuple | None,
+                         offset: int, limit: int) -> tuple[str | None, bool, int]:
+    """Count only reads that cannot uncover lines on a known short file.
+
+    The profile/path key survives unrelated calls; a changed version or a newly
+    covered line is progress. Compaction grants one content recovery per path.
+    """
+    key = (str(get_hermes_home()), resolved)
+    with _read_tracker_lock:
+        entries = task_data["path_progress"]
+        entry = entries.get(key)
+        if entry is None:
+            return None, False, 0
+        if version is None or entry["version"] != version:
+            entries.pop(key, None)
+            # The region cache uses mtime alone; ctime/size/inode changes also
+            # require fresh bytes even if an external editor preserved mtime.
+            for region in [region for region in task_data["dedup"] if region[0] == resolved]:
+                task_data["dedup"].pop(region, None)
+                task_data["dedup_hits"].pop(region, None)
+                task_data["dedup_generation_reads"].discard(region)
+            return None, True, 0
+        if entry["recovery"]:
+            entry["recovery"] = False
+            entry["futile"] = 0
+            return None, True, 0
+        requested = set(range(offset, min(offset + limit, entry["total"] + 1)))
+        if requested - entry["seen"]:
+            entry["futile"] = 0
+            return None, False, 0
+        entry["futile"] = min(entry["futile"] + 1, _PATH_STALL_AFTER)
+        count = entry["futile"]
+        if count < _PATH_STALL_AFTER:
+            return None, False, count
+        return json.dumps({
+            "status": "stalled_path", "path": resolved,
+            "version": list(version), "content_returned": False,
+            "error": "BLOCKED: Repeated reads of this short unchanged file uncover no new lines. "
+                     "Stop reading this path; use the earlier content, edit it, or replan the task.",
+        }), False, count
+
+
+def _record_path_progress(task_data: dict, resolved: str, version: tuple | None,
+                          offset: int, result: dict) -> None:
+    total = result.get("total_lines")
+    if (version is None or result.get("error") or not isinstance(total, int)
+            or not 0 <= total <= _SHORT_FILE_LINES or version[2] > _SHORT_FILE_BYTES
+            or result.get("truncated_by")):
+        return
+    # Count only the lines actually returned, including a page limited by bytes.
+    lines = len((result.get("content") or "").splitlines())
+    seen = set(range(offset, min(offset + lines, total + 1)))
+    key = (str(get_hermes_home()), resolved)
+    with _read_tracker_lock:
+        entry = task_data["path_progress"].get(key)
+        if entry is None or entry["version"] != version:
+            entry = {"version": version, "total": total, "seen": set(),
+                     "futile": 0, "recovery": False}
+            task_data["path_progress"][key] = entry
+        if seen - entry["seen"]:
+            entry["futile"] = 0
+        entry["seen"].update(seen)
+        _cap_read_tracker_data(task_data)

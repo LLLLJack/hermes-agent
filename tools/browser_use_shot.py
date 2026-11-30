@@ -107,6 +107,53 @@ def make_new_tab(new_tab: Callable[..., Any], cdp: Callable[..., Any],
     return new_tab_in_front
 
 
+def make_navigation_recovering_new_tab(
+    original_new_tab: Callable[..., Any],
+    cdp: Callable[..., Any],
+    switch_tab: Callable[..., Any],
+) -> Callable[..., Any]:
+    """Retry a failed *new-tab* navigation once, without touching existing tabs.
+
+    The pinned harness creates about:blank and then calls Page.navigate. In a
+    stalled renderer the navigation may time out while the browser itself and
+    Target.createTarget stay responsive. Creating the target with the URL in
+    the SAME CDP operation is a narrowly scoped fallback for that case.
+
+    Never retry a form submit, an explicit goto_url on an existing tab, or a
+    non-navigation timeout. The old tab remains intact: it could be shared
+    with another daemon or contain an active user conversation.
+    """
+
+    def new_tab_with_recovery(url="about:blank"):
+        try:
+            return original_new_tab(url)
+        except TimeoutError as exc:
+            if not (
+                isinstance(url, str)
+                and url.startswith(("https://", "http://"))
+                and "Page.navigate timed out" in str(exc)
+            ):
+                raise
+            _log.warning("new_tab: Page.navigate timed out; trying direct Target.createTarget once")
+            result = cdp("Target.createTarget", url=url, background=True)
+            tid = result.get("targetId")
+            if not tid:
+                raise RuntimeError("new_tab navigation recovery could not create a target") from exc
+            try:
+                switch_tab(tid)
+            except Exception:
+                # Only the target whose ID came from this recovery call is ours
+                # to clean up; never guess which earlier tab had stalled.
+                try:
+                    cdp("Target.closeTarget", targetId=tid)
+                except Exception:
+                    _log.warning("new_tab: could not clean up failed recovery target", exc_info=True)
+                raise
+            return tid
+
+    return new_tab_with_recovery
+
+
 def _is_harness_helper(fn: Any) -> bool:
     """True for the harness's own helper; a same-named function from the agent's workspace
     ``agent_helpers.py`` (loaded into the helpers module at import) is the agent's choice."""
@@ -143,8 +190,13 @@ def install(helpers: Any, activate: str = ACTIVATE_NEVER) -> None:
     if _is_harness_helper(helpers.capture_screenshot):
         helpers.capture_screenshot = make_capture_screenshot(helpers.cdp, helpers.current_tab,
                                                              activate_hidden=check)
-    if activate != ACTIVATE_NEVER and _is_harness_helper(helpers.new_tab):
-        helpers.new_tab = make_new_tab(helpers.new_tab, helpers.cdp, activate=check)
+    if _is_harness_helper(helpers.new_tab):
+        # All browsers get a single new-tab navigation retry. Only unattended
+        # cloud browsers get tab activation; local profiles must not lose focus.
+        open_tab = make_navigation_recovering_new_tab(helpers.new_tab, helpers.cdp, helpers.switch_tab)
+        if activate != ACTIVATE_NEVER:
+            open_tab = make_new_tab(open_tab, helpers.cdp, activate=check)
+        helpers.new_tab = open_tab
 
 
 _HARNESS_MODULE_ARGS = ["-m", "browser_harness.run"]

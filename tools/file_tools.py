@@ -38,6 +38,7 @@ from tools.file_tools_write_guards import (
     _check_cross_profile_path, _check_protected_instruction_write, _check_sensitive_path,
     _is_internal_file_tool_content, _stale_overwrite_blocker, _stale_write_refusal)
 from tools.file_tools_read_tracking import (
+    _check_path_progress, _read_path_version, _record_path_progress,
     _bump_consecutive, _cap_read_tracker_data, _carry_full_write_baselines, _check_file_staleness,
     _check_not_found_cache, _dedup_lookup, _known_full_content_sha256,
     _file_metadata, _file_version, _on_host,
@@ -729,7 +730,11 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
         # Same rule as skill_view: the review fork shares the parent's task_id and its
         # read-before-write guard needs a real read, which the stub path never records (#95976).
         version_before = _file_metadata(resolved_str) if _file_ops_uses_host_paths(file_ops) else None
-        if (cached_version is not None and not is_background_review()
+        version = _read_path_version(resolved_str) if _file_ops_uses_host_paths(file_ops) else None
+        stalled, recovery, futile = _check_path_progress(task_data, resolved_str, version, offset, limit)
+        if stalled is not None and not is_background_review():
+            return stalled
+        if (cached_version is not None and not recovery and not is_background_review()
                 and version_before == cached_version and content_served_in_generation):
             return _dedup_stub_or_block(task_data, dedup_key, path)
 
@@ -781,6 +786,10 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
                 "Consider reading only the section you need with offset and limit "
                 "to keep context usage efficient."))
 
+        if version is not None and version == _read_path_version(resolved_str):
+            _record_path_progress(task_data, resolved_str, version, offset, result_dict)
+        if futile >= 3:
+            result_dict["_warning"] = "Repeated reads of this unchanged path uncover no new lines; use earlier content or replan."
         total_lines = result_dict.get("total_lines")
         if result_dict.get("truncated_by") == "bytes":
             end_line = int(result_dict.get("next_offset", offset)) - 1
@@ -794,7 +803,7 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
                                         end_line=end_line, total_lines=total_lines,
                                         version_before=version_before,
                                         snapshot=getattr(result, "_snapshot", None))
-        if count >= 4:
+        if count >= 4 and not recovery:
             return tool_error(
                 f"BLOCKED: You have read this exact file region {count} times in a row. "
                 "The content has NOT changed. You already have this information. "
@@ -802,7 +811,7 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
                 path=path,
                 already_read=count,
                 **{GUARDRAIL_REFUSAL_KEY: True})
-        if count >= 3:
+        if count >= 3 and not recovery:
             result_dict["_warning"] = (
                 f"You have read this exact file region {count} times consecutively. "
                 "The content has not changed since your last read. Use the information you already have. "

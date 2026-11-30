@@ -510,3 +510,60 @@ def test_guardrail_halt_emits_final_response_through_stream_delta_callback():
     assert halt_text in text_deltas, (
         f"halt message was never streamed; callback only saw {deltas!r}"
     )
+
+
+@pytest.mark.parametrize("pending, activated", [(True, True), (True, False), (False, False)])
+def test_stalled_read_warning_only_recovery_once(pending, activated):
+    from agent.turn_tool_round import recover_stalled_read
+    from agent.error_classifier import FailoverReason
+    from agent.tool_guardrails import ToolCallGuardrailController, ToolCallGuardrailConfig
+    controller = ToolCallGuardrailController(ToolCallGuardrailConfig(hard_stop_enabled=False))
+    args = {"path": "/tmp/recovery.txt"}
+    payload = json.dumps({"status": "stalled_path", "path": args["path"], "version": [1,2,3]})
+    for _ in range(3):
+        decision = controller.after_call("read_file", args, payload)
+    assert not decision.should_halt
+    agent = SimpleNamespace(_tool_guardrails=controller, _has_pending_fallback=MagicMock(return_value=pending),
+                            _try_activate_fallback=MagicMock(return_value=activated),
+                            model="fallback-model", provider="fallback-provider", _emit_diagnostic_status=MagicMock())
+    with patch("tools.file_tools_read_tracking.reset_file_dedup") as reset:
+        assert recover_stalled_read(agent, "task") is activated
+        assert reset.call_count == int(activated)
+        controller.stalled_read_recovery_requested = True
+        assert not recover_stalled_read(agent, "task")
+    assert agent._try_activate_fallback.call_count == int(pending)
+    if pending:
+        agent._try_activate_fallback.assert_called_once_with(reason=FailoverReason.tool_loop_stalled)
+    assert controller.halt_decision is None
+    controller.reset_for_turn()
+    assert not controller.stalled_read_recovery_requested
+
+
+def test_stalled_read_real_tool_round_continues_after_fallback():
+    from agent.error_classifier import FailoverReason
+    agent = _make_agent("read_file", max_iterations=10)
+    args = {"path": "/tmp/stalled.txt"}
+    payload = json.dumps({"status": "stalled_path", "path": args["path"], "version": [1, 2, 3]})
+    agent.client.chat.completions.create.side_effect = [
+        *[_mock_response(content="", finish_reason="tool_calls", tool_calls=[
+            _mock_tool_call("read_file", json.dumps(args), f"stall{i}")]) for i in range(3)],
+        _mock_response(content="done after fallback", finish_reason="stop", tool_calls=None),
+    ]
+    agent._disable_streaming = True
+    with (
+        patch("model_tools.handle_function_call", return_value=payload) as dispatch,
+        patch.object(agent, "_has_pending_fallback", return_value=True),
+        patch.object(agent, "_try_activate_fallback", return_value=True) as switch,
+        patch.object(agent, "_persist_session"),
+        patch.object(agent, "_save_trajectory"),
+        patch.object(agent, "_cleanup_task_resources"),
+        patch("tools.file_tools_read_tracking.reset_file_dedup") as reset,
+    ):
+        result = agent.run_conversation("Finish the task")
+    assert dispatch.call_count == 3
+    switch.assert_called_once_with(reason=FailoverReason.tool_loop_stalled)
+    assert reset.call_count >= 1
+    assert result["turn_exit_reason"].startswith("text_response")
+    assert result["final_response"] == "done after fallback"
+    assert len([m for m in result["messages"] if m.get("role") == "tool"]) == 3
+    assert "guardrail" not in result

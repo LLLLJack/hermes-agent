@@ -322,6 +322,28 @@ TURN_SETTLE_SECONDS = 45.0
 STOP_TAIL_RESERVE_SECONDS = 10.0
 
 
+def refresh_runtime_heartbeat(runner, loop):
+    """Refresh the aggregate on its owning loop before marking the gateway live."""
+    from gateway.run import _write_runtime_status_quiet, safe_schedule_threadsafe
+
+    if runner is None or loop is None:
+        _write_runtime_status_quiet()
+        return
+
+    async def publish():
+        # A turn boundary may have published before the last worker or callback settled.
+        # Read and publish together on the loop so a later turn cannot be overwritten.
+        _write_runtime_status_quiet(active_agents=runner._active_work_count())
+
+    future = safe_schedule_threadsafe(publish(), loop, logger=logger)
+    if future is not None:
+        try:
+            future.result(timeout=3)
+        except TimeoutError:
+            future.cancel()
+            raise
+
+
 def managed_turn_count(runner):
     """Unmapped claims, managed workers and owner mutations across the served authorities."""
     from gateway.session_runtime_workers import uncounted_runtime_work

@@ -1786,6 +1786,30 @@ def _fallback_api_mode_hint(fb: dict, fb_provider: str, fb_base_url_hint: Option
     return False, "chat_completions"
 
 
+def _fallback_client_base_url(fb_client, fb_provider: str, fb_base_url_hint: Optional[str]) -> str:
+    """Resolve a fallback route URL without assuming an OpenAI-SDK-shaped client.
+
+    External/provider-plugin clients may intentionally expose only the chat surface (for
+    example antigravity-cli) and therefore have no ``base_url`` attribute.  The provider
+    profile is the authoritative fallback in that case.
+    """
+    direct = str(getattr(fb_client, "base_url", "") or "").strip()
+    if direct:
+        return direct
+    hinted = str(fb_base_url_hint or "").strip()
+    if hinted:
+        return hinted
+    try:
+        from providers import get_provider_profile
+        profile = get_provider_profile(fb_provider)
+        profiled = str(getattr(profile, "base_url", "") or "").strip()
+        if profiled:
+            return profiled
+    except Exception:
+        logger.debug("Could not resolve provider-profile base_url for fallback %s", fb_provider, exc_info=True)
+    return ""
+
+
 def _fallback_api_mode_resolved(agent, fb_provider: str, fb_model: str, fb_base_url: str) -> str:
     """Re-detect api_mode from provider / resolved base URL / model when the hint pass
     landed on the chat_completions default (never called for an explicit api_mode)."""
@@ -1861,7 +1885,7 @@ def _fallback_chain_exhausted(agent, reason: FailoverReason | None) -> bool:
     short cooldown so next turn's restore_primary_runtime stays gated instead of replaying the whole
     context across every provider again."""
     from agent.fallback_cooldown import _RATE_LIMIT_FAILOVER_REASONS
-    if agent._fallback_chain and reason not in _RATE_LIMIT_FAILOVER_REASONS:
+    if agent._fallback_chain and reason not in _RATE_LIMIT_FAILOVER_REASONS and reason != FailoverReason.tool_loop_stalled:
         agent._rate_limited_until = max(
             getattr(agent, "_rate_limited_until", 0) or 0, time.monotonic() + _FALLBACK_EXHAUSTED_COOLDOWN_S)
     return False
@@ -1892,6 +1916,18 @@ def _should_skip_fallback_candidate(agent, fb: dict, fb_key: tuple, fb_provider:
         return True
     if not fb_provider or not fb_model:
         return True
+    if fb_provider == "openai-codex":
+        try:
+            from agent.codex_quota_guard import route_decision
+            quota = route_decision(
+                agent, fb_provider, fb_model,
+                base_url=str(fb.get("base_url") or "").strip() or None,
+            )
+            if quota.blocked:
+                logger.info("Fallback skip: %s/%s blocked by %s", fb_provider, fb_model, quota.reason)
+                return True
+        except Exception:
+            logger.debug("Codex quota guard failed while evaluating fallback candidate; fail-open", exc_info=True)
     from agent.fallback_cooldown import _is_entitlement_rejected
     if _is_entitlement_rejected(agent, fb_provider, fb_model):
         logger.info("Fallback skip: %s/%s was rejected as unentitled for this account", fb_provider, fb_model)
@@ -1984,12 +2020,60 @@ def _rescope_fallback_extra_body(agent, old_model: str, old_provider: str, old_b
         logger.debug("Failed to resolve extra_body for fallback %s; keeping current: %s", agent.model, _eb_err)
 
 
+def _persist_fallback_display_notice(agent, model: str, provider: str) -> None:
+    """Append a display-only fallback marker to durable session history.
+
+    ``role=user`` matches Hermes' existing presentation-metadata convention, while
+    ``display_kind=model_fallback`` keeps the row distinct from authored user text and lets
+    Agent Web render it as a compact system/timeline notice.  Manual ``model_switch``
+    rows are intentionally untouched and remain hidden by Agent Web.
+    """
+    from agent.agent_init_session import agent_interface
+    from persistence.conversation.messages import NewMessage
+
+    db = getattr(agent, "_session_db", None)
+    session_id = str(getattr(agent, "session_id", "") or "").strip()
+    if db is None or not session_id:
+        return
+    try:
+        from hermes_cli.model_switch import format_model_for_display
+        display_model = format_model_for_display(str(model or "").strip()) or str(model or "").strip()
+        if "/" in display_model:
+            display_model = display_model.rsplit("/", 1)[-1]
+        display_text = f"已切换备用模型：{display_model}"
+        row = {
+            "role": "user",
+            "content": display_text,
+            "display_kind": "model_fallback",
+            "display_metadata": {
+                "model": str(model or ""),
+                "provider": str(provider or ""),
+                "display_text": display_text,
+            },
+        }
+        lease = {
+            "turn_lease_holder": getattr(agent, "_active_session_turn_lease_holder", None),
+            "turn_lease_ttl_seconds": getattr(agent, "_active_session_turn_lease_ttl_seconds", 300.0) or 300.0,
+        }
+        if (store := agent_interface(agent)) is not None:
+            store.messages.append(session_id, NewMessage(**row), **lease)
+        else:
+            db.append_message(
+                session_id=session_id,
+                compression_lock_holder=getattr(agent, "_active_compression_lock_holder", None),
+                **row, **lease,
+            )
+    except Exception:
+        # A display-only marker must never break provider failover.
+        logger.debug("Failed to persist fallback display notice", exc_info=True)
+
+
 def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=None) -> bool:
     """Switch to the next fallback model/provider in the chain; False when exhausted. Swaps client,
     model slug and provider in place so the retry loop continues on the new backend; client
     construction goes through resolve_provider_client (no duplicated provider→key mappings)."""
     from agent.fallback_cooldown import _arm_rate_limit_cooldown, switch_deferred_by_reset
-    from agent.fallback_notice import announce_fallback_switch, fallback_trigger_text
+    from agent.fallback_notice import announce_fallback_switch, fallback_notice_hidden, fallback_trigger_text
     if switch_deferred_by_reset(agent, reason, reset_at):
         return False
     cooldown_seconds = _arm_rate_limit_cooldown(agent, reason, reset_at=reset_at)
@@ -2025,6 +2109,8 @@ def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=
                 remaining = max(0, math.ceil(agent._rate_limited_until - time.monotonic()))
                 notice += f" Primary retry eligible in ~{remaining} s; recovery is not guaranteed."
             announce_fallback_switch(agent, notice)
+            if not fallback_notice_hidden(agent):
+                _persist_fallback_display_notice(agent, fb_model, fb_provider)
             # ``_fallback_activated`` is also reused by `/model --once` restoration; separate
             # provenance so the restore path only emits a recovery notice after a real fallback.
             agent._provider_fallback_active = True
@@ -2212,11 +2298,19 @@ _SUMMARY_ATTEMPT_BUILDERS = {"codex_responses": _codex_summary_attempt, "anthrop
 
 
 def handle_max_iterations(agent, messages: list, api_call_count: int) -> str:
-    """Request a summary when max iterations are reached. Returns the final response text."""
+    """Request a final summary when max iterations are reached.
+
+    The ordinary turn loop is already over here, so no further caller tool is ever
+    executed.  A transport/provider failure during this last summary must still walk
+    the configured provider fallback chain instead of turning a recoverable backend
+    outage into a terminal user-visible failure.
+    """
     warning = f"⚠️  Reached maximum iterations ({agent.max_iterations}). Requesting summary..."
     if getattr(agent, "suppress_status_output", False):
         # Strict machine-readable mode (-Q, oneshot): keep diagnostics off stdout. quiet_mode is
-        # NOT the gate — the interactive CLI runs quiet_mode=True by default and must see this (#93220 class).
+        # NOT the gate — the interactive CLI runs quiet_mode=True by default and must see this.
+        # Strict machine-readable mode (hermes chat -Q, oneshot, background review): keep diagnostics out of
+        # stdout so wrappers receive only the final assistant content (#93220 class).
         logger.warning(warning)
     else:
         agent._safe_print(warning, diagnostic=True)
@@ -2229,36 +2323,63 @@ def handle_max_iterations(agent, messages: list, api_call_count: int) -> str:
     from agent.context_compressor import MAX_ITERATIONS_SUMMARY_REQUEST
     nudge = append_message(messages, {"role": "user", "content": MAX_ITERATIONS_SUMMARY_REQUEST})
 
+    final_response = _EMPTY_SUMMARY_RESPONSE
+    last_error = None
     try:
-        api_messages = _iteration_summary_api_messages(agent, messages)
-        build_attempt = _SUMMARY_ATTEMPT_BUILDERS.get(agent.api_mode, _chat_summary_attempt)
-        attempt = build_attempt(agent, api_messages, summary_api_request_id)
+        while True:
+            try:
+                # Rebuild for every provider: fallback activation can change api_mode,
+                # strict-message sanitization, context limits, client and reasoning policy.
+                api_messages = _iteration_summary_api_messages(agent, messages)
+                build_attempt = _SUMMARY_ATTEMPT_BUILDERS.get(agent.api_mode, _chat_summary_attempt)
+                attempt = build_attempt(agent, api_messages, summary_api_request_id)
 
-        # One retry on an empty summary; a summary empty once its <think> block is stripped is NOT retried.
-        final_response = _EMPTY_SUMMARY_RESPONSE
-        for retry_count in (0, 1):
-            text = attempt(retry_count)
-            if not text:
-                continue
-            if "<think>" in text:
-                text = re.sub(r'<think>.*?</think>\s*', '', text, flags=re.DOTALL).strip()
-            if text:
-                summary_call_outcome = "success"
-                append_message(messages, {"role": "assistant", "content": text})
-                final_response = text
-            break
+                route_text = ""
+                for retry_count in (0, 1):
+                    text = attempt(retry_count)
+                    if not text:
+                        continue
+                    if "<think>" in text:
+                        text = re.sub(r'<think>.*?</think>\s*', '', text, flags=re.DOTALL).strip()
+                    if text:
+                        route_text = text
+                    break
+                if route_text:
+                    summary_call_outcome = "success"
+                    append_message(messages, {"role": "assistant", "content": route_text})
+                    final_response = route_text
+                    break
+                last_error = RuntimeError("iteration summary returned no usable text")
+                logger.warning(
+                    "Iteration summary returned no usable text from %s/%s",
+                    getattr(agent, "provider", ""), getattr(agent, "model", ""),
+                )
+            except InterruptedError:
+                # A real user cancellation must not be converted into a provider
+                # failover that keeps the turn alive.
+                summary_call_outcome = "cancelled"
+                if messages and messages[-1] is nudge:
+                    messages.pop()
+                raise
+            except Exception as e:
+                last_error = e
+                logger.warning(
+                    "Failed to get iteration summary from %s/%s: %s",
+                    getattr(agent, "provider", ""), getattr(agent, "model", ""), e,
+                )
 
-    except InterruptedError:
-        # Cancellation is not a summary failure: drop the unanswered nudge and let the
-        # finalizer end the turn as interrupted so the pending message is requeued.
-        summary_call_outcome = "cancelled"
-        if messages and messages[-1] is nudge:
-            messages.pop()
-        raise
-    except Exception as e:
-        logger.warning("Failed to get summary response: %s", e)
-        from agent.turn_failure_copy import site_copy
-        final_response = site_copy("max_iterations_no_summary", limit=agent.max_iterations)
+            # Summary/finalization is side-effect free: unlike a tool-loop guardrail,
+            # switching provider here cannot replay a caller action.  The fallback
+            # helper also skips a chain entry resolving to the backend that just failed.
+            if not agent._has_pending_fallback() or not agent._try_activate_fallback():
+                if last_error and str(last_error) != "iteration summary returned no usable text":
+                    from agent.turn_failure_copy import site_copy
+                    final_response = site_copy("max_iterations_no_summary", limit=agent.max_iterations)
+                break
+            logger.info(
+                "Retrying max-iteration summary on fallback %s/%s",
+                getattr(agent, "provider", ""), getattr(agent, "model", ""),
+            )
     finally:
         from agent import relay_llm
         relay_llm.complete_logical_call(summary_api_request_id, outcome=summary_call_outcome)
