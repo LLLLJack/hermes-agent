@@ -367,6 +367,50 @@ def _send_compute_host_control(
         on_late_ack=on_late_ack)
 
 
+def _set_compute_host_model(rid, sid: str, session: dict, value: str, confirmed: bool) -> dict:
+    """Synchronously commit an idle selection on the child and mirror its route."""
+    release = _hold_transcript_claim(session)
+    handed_to_late_ack = False
+
+    def adopt(ack):
+        result = ack.get("result") or {}
+        if ack.get("type") in {"control.error", "error"} or result.get("confirm_required"):
+            return
+        info = ack.get("session_info") or {}
+        _apply_compute_host_metadata_mirror(session, ack)
+        # Do not carry a previously queued pick into the next isolated turn.
+        session.pop("pending_model_switch", None)
+        if info.get("model") and info.get("provider") and result.get("scope") != "once":
+            override = {"model": info["model"], "provider": info["provider"]}
+            session["model_override"] = override
+            if isinstance(session.get("resume_runtime_overrides"), dict):
+                session["resume_runtime_overrides"] = {
+                    **session["resume_runtime_overrides"], "model_override": override,
+                    "provider_override": info["provider"]}
+        _emit("session.info", sid, {**_compute_host_session_info(session), "model_selected": True})
+
+    def late(ack):
+        try:
+            adopt(ack)
+        finally:
+            release()
+
+    try:
+        ack = _send_compute_host_control(
+            sid, route_name="config.set.model", command=value,
+            payload={"confirm_expensive_model": confirmed}, on_late_ack=late)
+        if error := _compute_host_ack_error(rid, ack, 5001, "model switch failed"):
+            return error
+        adopt(ack)
+        return _ok(rid, ack.get("result") or {})
+    except queue.Empty:
+        handed_to_late_ack = True
+        return _err(rid, 5032, "model switch acknowledgement timed out")
+    finally:
+        if not handed_to_late_ack:
+            release()
+
+
 def _compute_host_ack_error(rid, ack: dict, code: int, default: str):
     """``_err`` for a ``control.error``/``error`` ack, else None."""
     if ack.get("type") in {"control.error", "error"}:

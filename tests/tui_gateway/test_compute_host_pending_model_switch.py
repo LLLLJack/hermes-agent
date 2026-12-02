@@ -34,9 +34,9 @@ def _session(**extra):
     return base
 
 
-def test_config_set_model_defers_on_compute_host_session(monkeypatch):
-    """Idle isolated session: config.set model must stash, not direct-apply."""
-    session = _session(_compute_host_active=True)
+def test_config_set_model_defers_on_busy_compute_host_session(monkeypatch):
+    """Busy isolated session: preserve the current turn and stash the pick."""
+    session = _session(_compute_host_active=True, running=True)
     server._sessions["sid-cfgset"] = session
     build_calls = []
     monkeypatch.setattr(server, "_start_agent_build", lambda *a, **k: build_calls.append(a))
@@ -78,3 +78,43 @@ def test_compute_host_turn_done_clears_pending_switch_on_success(monkeypatch):
         assert session["pending_model_switch"]["raw"] == "anthropic/claude-sonnet-4.6"
     finally:
         server._sessions.pop("sid-done", None)
+
+def test_idle_compute_host_selection_commits_and_mirrors(monkeypatch):
+    session = _session(_compute_host_active=True, _metadata_mirror={"model": "old", "provider": "old-provider"})
+    server._sessions["sid-idle"] = session
+    calls = []
+    released = []
+    monkeypatch.setattr(server, "_hold_transcript_claim", lambda s: lambda: released.append(True))
+    monkeypatch.setattr(server, "_start_agent_build", lambda *a, **k: (_ for _ in ()).throw(AssertionError("second agent built")))
+    monkeypatch.setattr(server, "_emit", lambda *a, **k: None)
+    monkeypatch.setattr(server, "_compute_host_session_info", lambda s: s["_metadata_mirror"])
+    def control(sid, **kw):
+        calls.append((sid, kw))
+        return {"type": "control.ack", "result": {"key": "model", "value": "gpt-6.2-sol", "scope": "global"},
+                "session_info": {"model": "gpt-6.2-sol", "provider": "openai-codex"}}
+    monkeypatch.setattr(server, "_send_compute_host_control", control)
+    try:
+        resp = server.handle_request({"id": "1", "method": "config.set", "params":
+            {"session_id": "sid-idle", "key": "model", "value": "gpt-6.2-sol --provider openai-codex --global"}})
+        assert resp["result"]["value"] == "gpt-6.2-sol"
+        assert calls[0][1]["route_name"] == "config.set.model"
+        assert "--global" in calls[0][1]["command"]
+        assert session["model_override"] == {"model": "gpt-6.2-sol", "provider": "openai-codex"}
+        assert session["_metadata_mirror"]["model"] == "gpt-6.2-sol"
+        assert "pending_model_switch" not in session
+        assert released == [True]
+    finally:
+        server._sessions.pop("sid-idle", None)
+
+
+def test_warm_resume_uses_live_mirror_and_saved_override(monkeypatch):
+    monkeypatch.setattr(server, "_session_default_route", lambda s: ("default-model", "default-provider"))
+    monkeypatch.setattr(server.git_probe, "branch", lambda cwd: "")
+    monkeypatch.setattr(server, "_project_info_for_cwd", lambda cwd: None)
+    for extra in (
+        {"model_override": {"model": "gpt-6.2-sol", "provider": "openai-codex"}},
+        {"_metadata_mirror": {"model": "gpt-6.2-sol", "provider": "openai-codex"}},
+        {"pending_model_switch": {"display_model": "gpt-6.2-sol", "display_provider": "openai-codex"}},
+    ):
+        info = server._fallback_session_info(_session(**extra))
+        assert (info["model"], info["provider"]) == ("gpt-6.2-sol", "openai-codex")
