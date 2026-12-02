@@ -34,7 +34,7 @@ def _restore_agent_model_runtime(agent, snapshot: dict | None) -> None:
     primary = snapshot.get("primary_runtime")
     if primary and hasattr(agent, "_restore_primary_runtime"):
         try:
-            agent._primary_runtime = copy.deepcopy(primary)
+            agent._primary_runtime = primary.copy()
             agent._fallback_activated = True
             agent._rate_limited_until = 0
             if agent._restore_primary_runtime():
@@ -52,7 +52,7 @@ def _restore_agent_model_runtime(agent, snapshot: dict | None) -> None:
         # check keeps a fallback that shares that URL from inheriting the primary's verdicts.
         if isinstance(primary, dict) and primary.get("model") == model:
             from agent.route_verdicts import restore_primary_route_verdicts
-            restore_primary_route_verdicts(agent, copy.deepcopy(primary))
+            restore_primary_route_verdicts(agent, primary.copy())
         if "reasoning_config" in snapshot:
             agent.reasoning_config = snapshot["reasoning_config"]
 

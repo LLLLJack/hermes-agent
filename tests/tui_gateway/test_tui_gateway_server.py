@@ -10587,6 +10587,8 @@ def test_config_set_model_switches_agent_without_touching_env(monkeypatch):
 
     agent = Agent()
     db = _Store()
+    transport_lock = threading.Lock()
+    agent._primary_runtime = {"client_kwargs": {"http_client": transport_lock}}
     agent._session_db = db
     persistence = types.SimpleNamespace(sessions=Sessions(), messages=Messages())
     monkeypatch.setattr(

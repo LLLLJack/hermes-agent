@@ -1,6 +1,7 @@
 """Rejection verdicts across ``/model ... --once`` and ``/model`` switches: each primary gets back only
 the verdicts it earned itself, never another route's (agent/route_verdicts.py)."""
 
+from threading import Lock
 from unittest.mock import MagicMock, patch
 
 from agent.route_verdicts import ROUTE_REJECTION_FIELDS
@@ -36,7 +37,10 @@ def test_once_switch_that_fails_over_restores_the_original_primarys_verdicts():
     agent = _make_agent(fallback_model=_FALLBACK)
     agent._reasoning_effort_rejected = True
     primary = _verdicts(agent)
+    lock = Lock()
+    agent._primary_runtime["client_kwargs"]["http_client"] = lock
     snapshot = server._snapshot_agent_model_runtime(agent)
+    assert snapshot["primary_runtime"]["client_kwargs"]["http_client"] is lock
 
     _switch(agent, "x-model", "https://x.example/v1")
     assert not any(_verdicts(agent).values())
