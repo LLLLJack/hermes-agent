@@ -251,11 +251,12 @@ def _expensive_model_confirm(result, current_base_url: str, current_api_key, age
     return {"value": result.new_model, "warning": msg, "confirm_required": True, "confirm_message": msg}
 
 
-def _commit_agent_switch(sid: str, session: dict, agent, result, current_model: str, snapshot):
+def _commit_agent_switch(sid: str, session: dict, agent, result, current_model: str, snapshot, *, model_selection=False):
     """Swap the live agent in place, then restart/persist/mark/announce; a failed swap aborts. The transcript
     claim is held for the whole commit (the marker writes the chat's transcript), so the idle reaper cannot
     release the lease between the ownership check and the marker."""
     with _transcript_claim(session):
+        previous_runtime = _snapshot_agent_model_runtime(agent) if model_selection else None
         try:
             agent.switch_model(
                 new_model=result.new_model, new_provider=result.target_provider, api_key=result.api_key,
@@ -271,11 +272,15 @@ def _commit_agent_switch(sid: str, session: dict, agent, result, current_model: 
             logger.warning("In-place model switch failed for TUI agent: %s", exc)
             raise ValueError(f"Model switch to {result.new_model} failed ({exc}); "
                              f"staying on {getattr(agent, 'model', current_model)}.") from exc
+        try:
+            _persist_live_session_runtime(session, model_selection=model_selection)
+        except Exception:
+            _restore_agent_model_runtime(agent, previous_runtime)
+            raise
         _restart_slash_worker(sid, session)
-        _persist_live_session_runtime(session)
         _persist_live_session_system_prompt(session)
         _append_model_switch_marker(session, model=result.new_model, provider=result.target_provider)
-        _emit_session_info(sid, session)
+        _emit_session_info(sid, session, model_selected=model_selection)
         if snapshot is not None:
             session["one_turn_model_restore"] = snapshot
         else:
@@ -338,10 +343,17 @@ def _apply_model_switch(
         profile_model, profile_provider = _config_model_target()
         session["composer_override_profile"] = {
             "model": profile_model, "provider": profile_provider}
+    override = {
+        "model": result.new_model, "provider": result.target_provider,
+        "base_url": result.base_url, "api_key": result.api_key, "api_mode": result.api_mode}
+    model_selection = count_switch and pin_session_override and not one_turn
     try:
         if agent:
             # Provenance must exist before this transaction persists the switched runtime.
-            _commit_agent_switch(sid, session, agent, result, current_model, restore_snapshot)
+            _commit_agent_switch(sid, session, agent, result, current_model, restore_snapshot,
+                                 model_selection=model_selection)
+        elif model_selection:
+            _persist_deferred_session_model(sid, session, override)
     except Exception:
         if records_composer_override:
             if had_composer_profile:
@@ -353,9 +365,10 @@ def _apply_model_switch(
     # Deliberately NOT written to process-global env (HERMES_MODEL & co.): the desktop hosts
     # every same-profile session in one process, so os.environ would leak the switch to all.
     if pin_session_override and isinstance(session, dict) and not one_turn:
-        session["model_override"] = {
-            "model": result.new_model, "provider": result.target_provider,
-            "base_url": result.base_url, "api_key": result.api_key, "api_mode": result.api_mode}
+        session["model_override"] = override
+        if isinstance(resume_overrides := session.get("resume_runtime_overrides"), dict):
+            session["resume_runtime_overrides"] = {
+                **resume_overrides, "model_override": override, "provider_override": result.target_provider}
     if persist_global:
         from hermes_cli.model_switch import persist_model_selection
         persist_model_selection(result)

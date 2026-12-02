@@ -89,3 +89,43 @@ def test_launch_profile_overrides_still_resolve_against_launch_config(homes):
     overrides = _resume(defer_history=True, omit_messages=True)
 
     assert overrides["provider_override"] == "custom:local-code"
+
+
+def test_idle_history_model_selection_persists_without_a_turn(homes):
+    home = homes["a"]
+    _store(home, "custom:local-code")
+    config = home / "config.yaml"
+    with config.open("a") as output:
+        output.write("  - name: Next-Route\n    base_url: http://127.0.0.1:59998/v1\n"
+                     "    api_key: k-next\n    models: [next-model]\n")
+    db = storage_handle(home)
+    before = db.messages.read_transcript(_STORED)
+
+    resume = server.handle_request({"id": "resume", "method": "session.resume", "params": {
+        "session_id": _STORED, "source": "reading-web", "defer_history": True, "omit_messages": True}})
+    assert "error" not in resume, resume
+    sid = resume["result"]["session_id"]
+    record = server._sessions[sid]
+    assert record["agent"] is None
+    try:
+        reply = server.handle_request({"id": "set", "method": "config.set", "params": {
+            "session_id": sid, "key": "model", "value": "next-model --provider custom:next-route --global"}})
+        assert "error" not in reply, reply
+        assert reply["result"]["value"] == "next-model"
+        assert record["agent"] is None
+        assert db.messages.read_transcript(_STORED) == before
+        row = db.sessions.get(_STORED)
+        assert (row.model, row.model_config["provider"]) == ("next-model", "custom:next-route")
+        previous = row.model_config["model_selection_history"]
+        assert (previous["previous_model"], previous["previous_provider"]) == ("local-code", "custom:local-code")
+        next_build = server._deferred_build_agent_kwargs(record, db)
+        assert next_build["model_override"]["model"] == "next-model"
+        assert next_build["provider_override"] == "custom:next-route"
+    finally:
+        server._sessions.pop(sid, None)
+        if lease := record.get("active_session_lease"):
+            lease.release()
+
+    resumed = _resume(defer_history=True, omit_messages=True)
+    assert resumed["model_override"]["model"] == "next-model"
+    assert resumed["provider_override"] == "custom:next-route"
