@@ -186,11 +186,11 @@ class TestVpsImageCapabilities(unittest.TestCase):
                     "default_image_size": "1K",
                 }
             def default_model(self):
-                return "gemini-nano-banana-2.1"
+                return "gemini-nano-banana-3"
         with patch.object(ig, "_read_configured_image_provider",
                           return_value="vertex-gemini"), \
              patch.object(ig, "_read_configured_image_model",
-                          return_value="gemini-nano-banana-2.1"), \
+                          return_value="gemini-nano-banana-3"), \
              patch("agent.image_gen_registry.get_provider",
                    return_value=_Prov()), \
              patch("hermes_cli.plugins._ensure_plugins_discovered"):

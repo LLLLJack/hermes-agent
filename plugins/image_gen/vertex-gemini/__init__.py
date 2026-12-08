@@ -29,15 +29,15 @@ from agent.vertex_adapter import get_vertex_credentials, has_vertex_credentials
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_MODEL = "gemini-nano-banana-2.1"
+DEFAULT_MODEL = "gemini-nano-banana-3"
 MAX_REFERENCE_IMAGES = 14
 MAX_SOURCE_BYTES = 25 * 1024 * 1024
 
-_NANO_BANANA_21_ASPECT_RATIOS = (
+_NANO_BANANA_ASPECT_RATIOS = (
     "1:1", "1:4", "1:8", "2:3", "3:2", "3:4", "4:1",
     "4:3", "4:5", "5:4", "8:1", "9:16", "16:9", "21:9",
 )
-_NANO_BANANA_21_IMAGE_SIZES = ("1K", "2K", "4K")
+_NANO_BANANA_IMAGE_SIZES = ("1K", "2K", "4K")
 _ASPECT_ALIASES = {"landscape": "16:9", "square": "1:1", "portrait": "9:16"}
 
 _VERTEX_RESPONSE_ASPECT_ENUM = {
@@ -63,13 +63,24 @@ _VERTEX_RESPONSE_SIZE_ENUM = {
 }
 
 _MODELS: Dict[str, Dict[str, Any]] = {
+    "gemini-nano-banana-3": {
+        "display": "Gemini Nano Banana 3",
+        "speed": "Flash-class",
+        "strengths": "Image generation and precision editing with text and reference images",
+        # Intentionally retain the 2.1 raster controls and 2K default.
+        # Do not implicitly enable the higher-cost 8K or layered outputs.
+        "image_size": "2K",
+        "image_sizes": _NANO_BANANA_IMAGE_SIZES,
+        "aspect_ratios": _NANO_BANANA_ASPECT_RATIOS,
+        "response_format_image": True,
+    },
     "gemini-nano-banana-2.1": {
         "display": "Gemini Nano Banana 2.1",
         "speed": "Flash-class",
-        "strengths": "Latest GA image generation/editing; stronger text, consistency, and wide panoramas",
+        "strengths": "Previous raster image generation and editing model",
         "image_size": "2K",
-        "image_sizes": _NANO_BANANA_21_IMAGE_SIZES,
-        "aspect_ratios": _NANO_BANANA_21_ASPECT_RATIOS,
+        "image_sizes": _NANO_BANANA_IMAGE_SIZES,
+        "aspect_ratios": _NANO_BANANA_ASPECT_RATIOS,
         "response_format_image": True,
     },
     "gemini-3-pro-image-preview": {
@@ -150,7 +161,7 @@ def _resolve_model(explicit: Any = None) -> Tuple[str, Dict[str, Any]]:
         explicit
         or _scoped_env("VERTEXAI_IMAGE_MODEL")
         or scoped.get("model")
-        or image_config.get("model")
+        or (image_config.get("model") if image_config.get("provider") in (None, "vertex-gemini") else None)
         or DEFAULT_MODEL
     ).strip()
     return candidate, _MODELS.get(candidate, {"display": candidate, "image_size": ""})
@@ -258,7 +269,7 @@ def _request_body(
         # Vertex v1's current responseFormat.image fields are enum-backed.
         # Sending the human-readable strings used by legacy imageConfig is
         # rejected, while staying on imageConfig silently ignores imageSize for
-        # Nano Banana 2.1.
+        # Nano Banana 2.1; the same v1 field form also supports Nano Banana 3.
         response_image: Dict[str, Any] = {
             "aspectRatio": _VERTEX_RESPONSE_ASPECT_ENUM[resolved_aspect],
         }
@@ -293,7 +304,7 @@ def _parse_image(payload: Dict[str, Any]) -> Tuple[str, str]:
         for part in content.get("parts") or []:
             if not isinstance(part, dict):
                 continue
-            # Nano Banana 2.1 may emit an internal image-bearing thought part
+            # The image model may emit an internal image-bearing thought part
             # before the user-visible final image. Never surface/save reasoning
             # artifacts as the generated result.
             if part.get("thought") is True:
@@ -394,13 +405,16 @@ class VertexGeminiImageGenProvider(ImageGenProvider):
         try:
             runtime = _resolve_runtime()
             with httpx.Client(
-                headers={"Authorization": f"Bearer {runtime['token']}"},
                 follow_redirects=True,
                 timeout=300.0,
             ) as client:
                 source_parts = [_image_part(reference, client) for reference in sources]
                 response = client.post(
                     f"{runtime['base_url']}/models/{model}:generateContent",
+                    # Send the Google credential only on the configured model request,
+                    # never on downloads of user-supplied reference images.
+                    headers={"Authorization": f"Bearer {runtime['token']}"},
+                    follow_redirects=False,
                     json=_request_body(prompt, aspect, model_meta, source_parts, image_size=image_size),
                 )
                 if response.is_error:
@@ -412,7 +426,9 @@ class VertexGeminiImageGenProvider(ImageGenProvider):
                         prompt=prompt,
                         aspect_ratio=aspect,
                     )
-                encoded, extension = _parse_image(response.json())
+                payload = response.json()
+                reported_model = payload.get("modelVersion") or None
+                encoded, extension = _parse_image(payload)
                 base64.b64decode(encoded, validate=True)
                 path = save_b64_image(
                     encoded,
@@ -439,6 +455,7 @@ class VertexGeminiImageGenProvider(ImageGenProvider):
             modality=modality,
             extra={
                 "source_images": len(sources),
+                "reported_model": reported_model,
                 "image_size": image_size or None,
                 "project": runtime["project"],
                 "location": runtime["region"],

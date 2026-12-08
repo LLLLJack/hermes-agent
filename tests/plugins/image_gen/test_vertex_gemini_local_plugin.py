@@ -27,7 +27,7 @@ def test_provider_declares_image_edit_capabilities(tmp_path: Path):
     assert provider.capabilities() == {
         "modalities": ["text", "image"],
         "max_reference_images": 14,
-        "aspect_ratios": list(module._NANO_BANANA_21_ASPECT_RATIOS),
+        "aspect_ratios": list(module._NANO_BANANA_ASPECT_RATIOS),
         "image_sizes": ["1K", "2K", "4K"],
         "default_image_size": "2K",
     }
@@ -87,13 +87,13 @@ def test_scoped_vertex_model_config_wins_over_top_level(monkeypatch):
     assert module._resolve_model()[0] == "gemini-2.5-flash-image"
 
 
-def test_nano_banana_21_is_default_and_supports_full_output_controls(monkeypatch):
+def test_nano_banana_3_is_default_and_supports_full_output_controls(monkeypatch):
     module = _load_plugin()
     monkeypatch.setattr(module, "_load_config", lambda: {})
     monkeypatch.setattr(module, "_scoped_env", lambda _name: "")
 
     model, meta = module._resolve_model()
-    assert model == "gemini-nano-banana-2.1"
+    assert model == "gemini-nano-banana-3"
     assert tuple(meta["image_sizes"]) == ("1K", "2K", "4K")
     assert "1:8" in meta["aspect_ratios"]
     assert "21:9" in meta["aspect_ratios"]
@@ -137,3 +137,37 @@ def test_parse_image_skips_internal_thought_image():
     data, extension = module._parse_image(payload)
     assert data == "ZmluYWw="
     assert extension == "png"
+
+def test_default_vertex_model_is_independent_of_primary_codex_image_default(monkeypatch):
+    module = _load_plugin()
+    monkeypatch.setattr(module, "_scoped_env", lambda _name: "")
+    monkeypatch.setattr(module, "_load_config", lambda: {"image_gen": {"provider": "openai-codex", "model": "gpt-image-2-high"}})
+    model, meta = module._resolve_model()
+    assert model == "gemini-nano-banana-3"
+    assert module.VertexGeminiImageGenProvider().list_models()[0]["id"] == model
+    assert module._resolve_image_size(None, meta) == "2K"
+    assert module._resolve_model("gemini-nano-banana-2.1")[0] == "gemini-nano-banana-2.1"
+
+
+def test_generation_reports_server_version_and_scopes_request_auth(monkeypatch, tmp_path):
+    module = _load_plugin()
+    seen = []
+    def handler(request):
+        seen.append((request.url.host, "authorization" in request.headers))
+        if request.method == "GET":
+            return httpx.Response(200, content=b"test image", headers={"content-type": "image/png"})
+        return httpx.Response(200, json={"modelVersion": "gemini-nano-banana-3", "candidates": [{"content": {"parts": [
+            {"inlineData": {"mimeType": "image/png", "data": "ZmluYWw="}},
+        ]}}]})
+    original_client = httpx.Client
+    monkeypatch.setattr(module.httpx, "Client",
+        lambda **kw: original_client(transport=httpx.MockTransport(handler), **kw))
+    monkeypatch.setattr(module, "_resolve_runtime", lambda: {
+        "token": "unit-test", "region": "global", "project": "test", "base_url": "https://model.test/v1"})
+    monkeypatch.setattr(module, "_load_config", lambda: {})
+    monkeypatch.setattr(module, "_scoped_env", lambda _: "")
+    monkeypatch.setattr(module, "save_b64_image", lambda *a, **kw: tmp_path / "image.png")
+    result = module.VertexGeminiImageGenProvider().generate("make it a square", image_url="https://reference.test/sample.png")
+    assert result["success"] and result["model"] == result["reported_model"] == "gemini-nano-banana-3"
+    assert result["source_images"] == 1 and result["image_size"] == "2K"
+    assert seen == [("reference.test", False), ("model.test", True)]
