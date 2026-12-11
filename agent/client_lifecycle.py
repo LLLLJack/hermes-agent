@@ -142,14 +142,15 @@ def _swap_fallback_clients(agent, fb_client, fb_provider: str, fb_model: str, fb
         bind_bedrock_runtime(agent, fb_base_url, fb_api_mode)
         return
     # The SDK exposes an empty/stale api_key when a rotating source is installed.
-    key_provider = vars(fb_client).get("_api_key_provider")
+    key_provider = getattr(fb_client, "__dict__", {}).get("_api_key_provider")
     if not callable(key_provider):
         # CodexAuxiliaryClient mirrors the SDK's empty .api_key; the rotating bearer still lives
         # on the client it wraps (#135474).
         real = getattr(fb_client, "_real_client", None)
         if real is not None:
-            key_provider = vars(real).get("_api_key_provider")
-    credential = key_provider if callable(key_provider) else fb_client.api_key
+            key_provider = getattr(real, "__dict__", {}).get("_api_key_provider")
+    credential = key_provider if callable(key_provider) else getattr(fb_client, "api_key", "")
+    sdk_shaped_client = hasattr(fb_client, "api_key") and hasattr(fb_client, "base_url")
     if fb_api_mode == "anthropic_messages":
         from agent.anthropic_adapter import build_anthropic_client
         from agent.anthropic_credentials import native_anthropic_fallback_token, anthropic_route_is_oauth
@@ -173,7 +174,8 @@ def _swap_fallback_clients(agent, fb_client, fb_provider: str, fb_model: str, fb
     if timeout is not None:
         agent._client_kwargs["timeout"] = timeout
         # Rebuild now so the timeout applies to the very next request, not only after a rotation rebuild.
-        agent._replace_primary_openai_client(reason="fallback_timeout_apply")
+        if sdk_shaped_client:
+            agent._replace_primary_openai_client(reason="fallback_timeout_apply")
 
 
 class ClientLifecycleMixin:

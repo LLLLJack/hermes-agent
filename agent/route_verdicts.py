@@ -12,7 +12,6 @@ The primary's own verdicts come back with it. ``_disable_streaming`` resets to t
 """
 from __future__ import annotations
 
-import copy
 from typing import Any
 
 ROUTE_REJECTION_FIELDS = (
@@ -103,4 +102,7 @@ def restore_primary_route_verdicts(agent: Any, rt: dict[str, Any]) -> None:
 def primary_runtime_for_restore(agent: Any) -> Any:
     """A copy of ``agent._primary_runtime`` for a ``/model ... --once`` restore, carrying the
     primary's current verdicts (the live ones when the agent is on its primary right now)."""
-    return _stamp_primary_verdicts(agent, copy.deepcopy(getattr(agent, "_primary_runtime", None)))
+    primary = getattr(agent, "_primary_runtime", None)
+    # The route owns live clients and callable credentials. Keep their identity
+    # and copy the mapping whose verdict stamp will be replaced.
+    return _stamp_primary_verdicts(agent, primary.copy() if isinstance(primary, dict) else primary)

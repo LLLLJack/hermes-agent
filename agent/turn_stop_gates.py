@@ -134,7 +134,7 @@ def _append_interim_answer(agent, final_msg, messages, conversation_history, flu
 def apply_stop_gates(
     agent: Any, final_msg: dict[str, Any], *, final_response: Any, messages: list[dict[str, Any]],
     conversation_history: Any, pending_verification_response: Any,
-    pending_verification_response_previewed: Any,
+    pending_verification_response_previewed: Any, user_message: Any = None,
 ) -> StopGateVerdict:
     """Run verify-on-stop → pre_verify hook → kanban stop guard, in that order. Nudges
     are user-role rows appended only after the assistant answer row, so role alternation
@@ -216,6 +216,24 @@ def apply_stop_gates(
             "(kanban_complete/kanban_request_review/kanban_block) — nudging to finish"
         )
         return verdict
+    # A successful provider fallback can still abandon an in-progress file task:
+    # a brief "still working" reply is not an artifact delivery. Only this narrow
+    # post-fallback case gets one continuation, never a tool replay by the runtime.
+    from agent.fallback_artifact_completion import fallback_artifact_nudge
+    _artifact_nudge = fallback_artifact_nudge(agent, user_message, final_response)
+    if _artifact_nudge:
+        agent._fallback_artifact_completion_attempts = 1
+        final_msg["finish_reason"] = "fallback_artifact_continue"
+        _append_interim_answer(
+            agent, final_msg, messages, conversation_history,
+            "fallback-artifact interim flush failed",
+        )
+        logger.warning(
+            "Fallback artifact stop gate: progress-only reply; continuing once (model=%s provider=%s)",
+            getattr(agent, "model", ""), getattr(agent, "provider", ""),
+        )
+        return _continue(_artifact_nudge, "_fallback_artifact_synthetic")
+
     return StopGateVerdict(
         continue_turn=False, final_response=final_response,
         pending_verification_response=pending_verification_response,

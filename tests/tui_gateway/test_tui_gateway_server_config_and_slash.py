@@ -1269,7 +1269,8 @@ def test_config_set_model_switches_agent_without_touching_env(monkeypatch):
 
     class Sessions:
         def get(self, _session_id):
-            return types.SimpleNamespace(model_config=db.model_config or {})
+            return types.SimpleNamespace(
+                model_config=db.model_config or {}, model="gpt-5.3-codex", billing_provider="openai-codex")
 
         def replace_session_config(self, _session_id, command):
             db.model_config = dict(command.model_config)
@@ -1288,6 +1289,8 @@ def test_config_set_model_switches_agent_without_touching_env(monkeypatch):
 
     agent = Agent()
     db = _Store()
+    transport_lock = threading.Lock()
+    agent._primary_runtime = {"client_kwargs": {"http_client": transport_lock}}
     agent._session_db = db
     persistence = types.SimpleNamespace(sessions=Sessions(), messages=Messages())
     monkeypatch.setattr(
@@ -1326,6 +1329,7 @@ def test_config_set_model_switches_agent_without_touching_env(monkeypatch):
             }
         )
 
+        assert "error" not in resp, resp
         assert resp["result"]["value"] == "anthropic/claude-sonnet-4.6"
         # Agent switched in place...
         assert agent.model == "anthropic/claude-sonnet-4.6"

@@ -148,6 +148,9 @@ def _stored_session_runtime_overrides(row: dict | None) -> dict:
     model, route = resume_route(model_config, model=row.get("model"), billing_provider=row.get("billing_provider"),
                                 billing_base_url=row.get("billing_base_url"))
     provider, base_url, api_mode = (str(value or "").strip() for value in (route.provider, route.base_url, route.api_mode))
+    if model_config.get("model") and model_config.get("provider"):
+        model, route = resume_route({k: v for k, v in model_config.items() if k != "gateway_runtime"})
+        provider, base_url, api_mode = (str(value or "").strip() for value in (route.provider, route.base_url, route.api_mode))
     service_tier = str(model_config.get("service_tier") or "").strip()
     reasoning_config = model_config.get("reasoning_config")
     from hermes_cli.runtime_provider import is_foreign_provider_endpoint
@@ -234,28 +237,83 @@ def _runtime_model_config(agent, existing: dict | None = None) -> dict:
     return config
 
 
-def _persist_live_session_runtime(session: dict | None) -> None:
+def _model_selection_history(persistence, row) -> dict:
+    """Retain the old route for display until an assistant reply follows the model selection."""
+    from persistence.conversation.messages import TranscriptRead, TranscriptView
+
+    config = row.model_config
+    previous = config.get("model_selection_history")
+    if isinstance(previous, dict) and isinstance(previous.get("selected_at"), (int, float)):
+        tail = persistence.messages.read_transcript(
+            row.session_id, TranscriptRead(view=TranscriptView.DISPLAY, limit=32, latest=True, include_lineage=True))
+        if not any(message.timestamp > previous["selected_at"] and message.role == "assistant"
+                   and not message.display_kind and message.finish_reason != "tool_calls" and message.content
+                   for message in tail):
+            return {**previous, "selected_at": time.time()}
+    runtime = config.get("gateway_runtime")
+    provider = runtime.get("provider") if isinstance(runtime, dict) else None
+    return {"selected_at": time.time(), "previous_model": row.model or "",
+            "previous_provider": provider or config.get("provider") or row.billing_provider or ""}
+
+
+def _write_session_runtime(persistence, session_key: str, row, session: dict, agent, *, model_selection=False) -> None:
+    from persistence.conversation.sessions import ReplaceSessionConfig
+
+    model_config = _runtime_model_config(agent, dict(row.model_config))
+    if model_selection:
+        model_config["model_selection_history"] = _model_selection_history(persistence, row)
+    if isinstance(composer_profile := session.get("composer_override_profile"), dict):
+        model_config["composer_override_profile"] = composer_profile
+    elif "composer_override_profile" in session:
+        model_config.pop("composer_override_profile", None)
+    if (tier_override := session.get("create_service_tier_override")) is not None:
+        model_config["service_tier"] = tier_override or "normal"
+    model = str(model_config.get("model") or "").strip()
+    persistence.sessions.replace_session_config(session_key, ReplaceSessionConfig(model_config, model or None))
+
+
+def _persist_live_session_runtime(session: dict | None, *, model_selection=False) -> None:
     """Persist active session runtime so future resumes restore the same footer."""
     live = _live_session_agent_db(session)
     if live is None or session is None:
         return
     agent, session_key, db = live
-    from persistence.conversation.sessions import ReplaceSessionConfig
     try:
         with _persistence_for(db) as persistence:
-            row = persistence.sessions.get(session_key)
-            model_config = _runtime_model_config(agent, row.model_config if row is not None else None)
-            if isinstance(composer_profile := session.get("composer_override_profile"), dict):
-                model_config["composer_override_profile"] = composer_profile
-            elif "composer_override_profile" in session:
-                model_config.pop("composer_override_profile", None)
-            if (tier_override := session.get("create_service_tier_override")) is not None:
-                # agent.service_tier is None for explicit normal; without this the distinction is erased on every persist.
-                model_config["service_tier"] = tier_override or "normal"
-            model = str(model_config.get("model") or "").strip()
-            persistence.sessions.replace_session_config(session_key, ReplaceSessionConfig(model_config, model or None))
+            if persistence is not None:
+                key = _submit_row_target_key(session) if model_selection else session_key
+                row = persistence.sessions.get(key)
+                if row is not None:
+                    _write_session_runtime(persistence, key, row, session, agent,
+                                           model_selection=model_selection)
     except Exception:
+        if model_selection:
+            raise
         logger.debug("failed to persist live session runtime", exc_info=True)
+
+
+def _persist_deferred_session_model(sid: str, session: dict, override: dict) -> None:
+    """Save a pick on a stored chat whose agent has not been built."""
+    from types import SimpleNamespace
+
+    if not (session.get("resume_session_id") or session.get("seeded")):
+        return  # A new draft still has no session row until its first prompt.
+    if (refusal := _ensure_active_session_slot(sid, session)) is not None:
+        raise SessionNotOwned(refusal)
+    with _transcript_claim(session), _session_db(session) as db, _persistence_for(db) as persistence:
+        if persistence is None:
+            raise RuntimeError("The session database is unavailable")
+        # The route snapshot contains no credential. Retain the existing tier
+        # and effort until first build resolves the new model's defaults.
+        row = persistence.sessions.get(session["session_key"])
+        if row is None:
+            raise RuntimeError("The stored conversation is no longer available")
+        cfg = row.model_config
+        route = SimpleNamespace(
+            **{key: override[key] for key in ("model", "provider", "base_url", "api_mode")},
+            service_tier=cfg.get("service_tier"), reasoning_config=cfg.get("reasoning_config"))
+        _write_session_runtime(persistence, row.session_id, row, session, route, model_selection=True)
+
 
 def _load_approval_mode() -> str:
     """Effective ``approvals.mode`` via the gate's own ``_get_approval_mode`` (a raw re-read missed the

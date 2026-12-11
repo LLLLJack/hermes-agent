@@ -78,10 +78,13 @@ def _write_display_sections(*, sections=None, drop_sections=(), **display_fields
     _save_cfg(cfg)
 
 
-def _emit_session_info(sid: str, session: dict) -> None:
+def _emit_session_info(sid: str, session: dict, *, model_selected=False) -> None:
     agent = session.get("agent")
     if agent is not None:
-        _emit("session.info", sid, _session_info(agent, session))
+        info = _session_info(agent, session)
+        if model_selected:
+            info["model_selected"] = True
+        _emit("session.info", sid, info)
 
 
 def _emit_all_session_info() -> None:
@@ -182,14 +185,12 @@ def _set_model(rid, params, key, value, session):
         from hermes_cli.model_switch import parse_model_switch_args
         sid = params.get("session_id", "")
         parsed_flags = parse_model_switch_args(value)
-        # Compute-host sessions ALWAYS defer, busy or idle. Their live agent is in
-        # the child process — the direct path below would build a SECOND agent in
-        # the server, switch that copy, and leave the child (which handles every
-        # turn) on the old model: checkmark shows the pick, requests keep the old
-        # model. The stash crosses the boundary in the turn frame and the child's
-        # turn thread applies it (_apply_pending_model_switch).
-        if session.get("running") or session.get("_compute_host_active"):
+        # A running turn keeps its current route. An IDLE isolated turn must
+        # apply/save on its actual compute-host agent, not just queue in memory.
+        if session.get("running"):
             return _stash_pending_model_switch(rid, key, value, session, confirmed, parsed_flags)
+        if session.get("_compute_host_active"):
+            return _set_compute_host_model(rid, sid, session, value, confirmed)
         explicit_provider = parsed_flags.explicit_provider
         failed_agent_init = session.get("agent") is None and session.get("agent_error") is not None
         failed_ready = session.get("agent_ready") if failed_agent_init else None
@@ -201,7 +202,16 @@ def _set_model(rid, params, key, value, session):
         failed_agent_init = (
             failed_agent_init and session.get("agent") is None and session.get("agent_error") is not None
             and session.get("agent_ready") is failed_ready and failed_ready.is_set())
-        if session.get("agent") is None and not explicit_provider.strip() and not failed_agent_init:
+        # Serialize a cold selection with first-turn agent construction. An
+        # already-started build must settle before the live switch can run.
+        if explicit_provider.strip() and not failed_agent_init and session.get("agent") is None:
+            with session.setdefault("agent_build_lock", threading.Lock()):
+                if not session.get("agent_build_started"):
+                    with _session_profile_runtime_scope(session):
+                        result = _apply_model_switch(sid, session, value, confirm_expensive_model=confirmed,
+                                                     parsed_flags=parsed_flags)
+                    return _model_switch_reply(rid, key, result)
+        if session.get("agent") is None and not failed_agent_init:
             _start_agent_build(sid, session)
             if init_err := _cfgset_await_agent(session, rid):
                 return init_err
@@ -227,6 +237,10 @@ def _set_model(rid, params, key, value, session):
             return _err(rid, 4001, "config.set model requires a live session; to change the "
                         "profile default run /setup, or use the Models page (dashboard) / "
                         "Settings -> Models (Desktop)")
+    return _model_switch_reply(rid, key, result)
+
+
+def _model_switch_reply(rid, key, result):
     return _kv(rid, key, result["value"], warning=result["warning"],
                confirm_required=result.get("confirm_required", False),
                confirm_message=result.get("confirm_message", ""), scope=result.get("scope", "session"))

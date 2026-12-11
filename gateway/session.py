@@ -1057,7 +1057,7 @@ class SessionStore(
             unbound = ((ended or tip_moved) and self._local_receipt_target(observed) is None
                        and not self._api_bound(observed))
             stale = ended and unbound
-            reset_reason = self._route_reset_reason(observed)
+            reset_reason = self._route_reset_reason(observed, allow_time_reset=touch_activity)
             checks = _RouteChecks(
                 sid, tip, stale, reset_reason,
                 # The heal below moves the route onto the tip, so a worker row that compressed while the

@@ -23,7 +23,8 @@ def _fallback_chain_exhausted(agent, reason: FailoverReason | None) -> bool:
     """Chain exhausted (always False). A non-empty chain walked on a non-rate-limit failure arms a
     short cooldown so next turn's restore_primary_runtime stays gated instead of replaying the whole
     context across every provider again."""
-    if agent._fallback_chain and reason not in _RATE_LIMIT_FAILOVER_REASONS:
+    if (agent._fallback_chain and reason not in _RATE_LIMIT_FAILOVER_REASONS
+            and reason != FailoverReason.tool_loop_stalled):
         agent._rate_limited_until = max(
             getattr(agent, "_rate_limited_until", 0) or 0, hermes_time.deadline_clock() + _FALLBACK_EXHAUSTED_COOLDOWN_S)
     return False

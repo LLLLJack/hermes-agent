@@ -43,6 +43,8 @@ import copy
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from agent.error_classifier import FailoverReason, classify_api_error
 from agent.message_sanitization import _strip_images_from_messages
 
@@ -204,7 +206,7 @@ def _mock_response(content: str):
     choice = SimpleNamespace(message=msg, finish_reason="stop")
     return SimpleNamespace(choices=[choice], model="grok-5", usage=None)
 
-def _make_agent():
+def _make_agent(provider="openrouter", model="x-ai/grok-5"):
     """Build a minimal AIAgent, mirroring the idiom in
     tests/agent/test_fallback_429_after_timeout.py."""
     from run_agent import AIAgent
@@ -217,8 +219,8 @@ def _make_agent():
         agent = AIAgent(
             api_key="fx",  # unused — the OpenAI client is mocked below
             base_url="https://openrouter.ai/api/v1",
-            provider="openrouter",
-            model="x-ai/grok-5",
+            provider=provider,
+            model=model,
             quiet_mode=True,
             skip_context_files=True,
             skip_memory=True,
@@ -227,11 +229,19 @@ def _make_agent():
         return agent
 
 class TestRunConversationRecoversFromCorruptImage400:
-    def test_strip_and_retry_succeeds_at_the_sequenced_provider_layer(self):
-        """A prior turn's image part has gone corrupt on replay. The first
-        attempt gets xAI's "Invalid PNG image." 400; the loop must strip
-        the image and retry once, succeeding on the second attempt with the
-        image no longer in the outgoing request.
+    @pytest.mark.parametrize(
+        ("provider", "model", "error"),
+        [
+            ("openrouter", "x-ai/grok-5", '{"code":"invalid-argument","error":"Invalid PNG image."}'),
+            (
+                "workbuddy-cn-magpie", "workbuddy/deepseek-v4.1-flash",
+                "WorkBuddy: Please start a new conversation, replace the image, and try again.",
+            ),
+        ],
+    )
+    def test_strip_and_retry_succeeds_at_the_sequenced_provider_layer(self, provider, model, error):
+        """A provider rejects a replayed image. The text follow-up must
+        succeed on the second attempt with the image omitted from the request.
         """
         history = [
             {
@@ -262,13 +272,19 @@ class TestRunConversationRecoversFromCorruptImage400:
             calls.append(copy.deepcopy(api_kwargs.get("messages")))
             attempt = len(calls)
             if attempt == 1:
+                if provider == "workbuddy-cn-magpie":
+                    # Magpie can send the refusal as an error inside HTTP 200 SSE.
+                    from openai import APIError
+                    import httpx
+
+                    raise APIError(error, request=httpx.Request("POST", "http://localhost/chat"), body=None)
                 raise _FakeApiError(
                     status_code=400,
-                    message='{"code":"invalid-argument","error":"Invalid PNG image."}',
+                    message=error,
                 )
             return _mock_response("The image was unreadable, but here's what I recall.")
 
-        agent = _make_agent()
+        agent = _make_agent(provider, model)
         agent._api_max_retries = 3
 
         with (

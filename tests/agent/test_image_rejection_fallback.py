@@ -450,6 +450,44 @@ class TestRejectionNeverReachesPersistedHistory:
         assert str(api_messages).count("data:image/png") == 2
 
 
+def test_workbuddy_retries_text_followup_with_historical_images_omitted():
+    from agent.conversation_loop import _clone_message_for_send
+    from agent.message_sanitization import _messages_carry_images
+    from agent.turn_recovery import recover_before_classification
+    from openai import APIError
+    import httpx
+
+    agent = TestRejectionNeverReachesPersistedHistory._agent(provider="workbuddy-cn-magpie")
+    history = TestRejectionNeverReachesPersistedHistory._history()[:1]
+    history.extend([
+        {"role": "assistant", "content": "Here is the spreadsheet."},
+        {"role": "user", "content": "I cannot download it."},
+    ])
+    wire = _clone_message_for_send([{"role": "system", "content": "system"}, *history])
+    error = APIError(
+        "WorkBuddy: Please start a new conversation, replace the image, and try again.",
+        request=httpx.Request("POST", "http://localhost/chat"),
+        body=None,
+    )
+
+    def recover():
+        return recover_before_classification(
+            agent, error, messages=history, api_messages=wire,
+            api_kwargs={}, active_system_prompt="sys", current_turn_user_idx=2,
+        )[0]
+
+    assert recover()
+    assert not _messages_carry_images(wire)
+    assert _messages_carry_images(history)
+    assert agent._image_rejecting_models == set()
+    assert not recover()
+
+    wire[-1]["content"] = history[0]["content"]
+    wire[1] = _clone_message_for_send(history[0])
+    assert not recover()
+    assert _messages_carry_images(wire[:2])
+
+
 def test_iteration_summary_strips_images_for_rejecting_model(tmp_path, monkeypatch):
     """The max-iterations summary hand-builds api_messages and bypasses build_api_request, so
     it must apply the same per-model strip; history keeps its image."""

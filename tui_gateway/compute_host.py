@@ -476,6 +476,17 @@ class ComputeHost:
         sid = str(frame.get("sid") or "")
         route_name = str(frame.get("route_name") or "")
         command = str(frame.get("command") or "")
+        if route_name == "config.set.model":
+            # Execute the normal config.set handler on the actual owner; unlike
+            # a slash mirror this preserves confirmation and structured errors.
+            response = server._methods["config.set"](frame.get("request_id"), {
+                "session_id": sid, "key": "model", "value": command,
+                "confirm_expensive_model": bool(frame.get("confirm_expensive_model"))})
+            if "error" in response:
+                error = response["error"]
+                return {"error": str(error.get("message") or "model switch failed"), "code": error.get("code")}
+            return {"result": response.get("result") or {},
+                    "session_info": server._session_info(session.get("agent"), session)}
         if route_name in {"session.save", "session.compress"}:
             params = {"session_id": sid}
             if route_name == "session.compress":
