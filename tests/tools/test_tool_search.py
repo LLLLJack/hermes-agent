@@ -981,7 +981,7 @@ class TestDeferredCallSchemaProbe:
 
 def test_dynamic_schema_enum_matches_tool_describe_and_deferred_validation():
     from tools.registry import registry
-    from tools.tool_search import validate_deferred_call_args
+    from tools.deferral import validate_deferred_call_args
 
     name = "mcp_probe_dynamic_enum_validation"
     toolset = "mcp-probe-dynamic-enum-validation"

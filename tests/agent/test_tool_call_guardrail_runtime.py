@@ -672,7 +672,7 @@ def test_stalled_read_real_tool_round_continues_after_fallback():
     ]
     agent._disable_streaming = True
     with (
-        patch("model_tools.handle_function_call", return_value=payload) as dispatch,
+        patch("tools.calls.handle_function_call", return_value=payload) as dispatch,
         patch.object(agent, "_has_pending_fallback", return_value=True),
         patch.object(agent, "_try_activate_fallback", return_value=True) as switch,
         patch.object(agent, "_persist_session"),

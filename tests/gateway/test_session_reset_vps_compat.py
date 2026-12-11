@@ -18,7 +18,7 @@ def _age(entry, *, minutes):
 
 def test_top_level_session_reset_idle_rotates_on_next_user_activity(tmp_path):
     store = _store(tmp_path, {"mode": "idle", "idle_minutes": 1, "at_hour": 4})
-    source = SessionSource(platform=Platform.WEIXIN, chat_id="wx-user", user_id="wx-user")
+    source = SessionSource(platform=Platform.TELEGRAM, chat_id="messaging-user", user_id="messaging-user")
     old = store.get_or_create_session(source)
     _age(old, minutes=2)
     store._save()
@@ -34,7 +34,7 @@ def test_top_level_session_reset_idle_rotates_on_next_user_activity(tmp_path):
 
 def test_internal_activity_does_not_time_rotate(tmp_path):
     store = _store(tmp_path, {"mode": "idle", "idle_minutes": 1, "at_hour": 4})
-    source = SessionSource(platform=Platform.WEIXIN, chat_id="wx-user", user_id="wx-user")
+    source = SessionSource(platform=Platform.TELEGRAM, chat_id="messaging-user", user_id="messaging-user")
     old = store.get_or_create_session(source)
     _age(old, minutes=2)
     store._save()
@@ -63,7 +63,7 @@ def test_api_server_explicit_conversation_is_not_time_rotated(tmp_path):
 def test_active_background_work_defers_time_rotation(tmp_path):
     config = GatewayConfig.from_dict({"session_reset": {"mode": "idle", "idle_minutes": 1}})
     store = SessionStore(tmp_path / "sessions", config, has_active_processes_fn=lambda _key: True)
-    source = SessionSource(platform=Platform.WEIXIN, chat_id="wx-user", user_id="wx-user")
+    source = SessionSource(platform=Platform.TELEGRAM, chat_id="messaging-user", user_id="messaging-user")
     old = store.get_or_create_session(source)
     _age(old, minutes=2)
     store._save()
@@ -80,7 +80,7 @@ def test_legacy_upstream_reset_keys_remain_inert(tmp_path):
         "reset_by_type": {"dm": {"mode": "idle", "idle_minutes": 1}},
     })
     store = SessionStore(tmp_path / "sessions", config)
-    source = SessionSource(platform=Platform.WEIXIN, chat_id="wx-user", user_id="wx-user")
+    source = SessionSource(platform=Platform.TELEGRAM, chat_id="messaging-user", user_id="messaging-user")
     old = store.get_or_create_session(source)
     _age(old, minutes=2)
     store._save()
@@ -97,7 +97,7 @@ def test_daily_boundary_rotates_after_local_four_am(monkeypatch, tmp_path):
     fixed_now = datetime(2026, 9, 21, 8, 0, 0)
     monkeypatch.setattr(lifecycle, "_now", lambda: fixed_now)
     store = _store(tmp_path, {"mode": "daily", "idle_minutes": 999999, "at_hour": 4})
-    source = SessionSource(platform=Platform.WEIXIN, chat_id="wx-user", user_id="wx-user")
+    source = SessionSource(platform=Platform.TELEGRAM, chat_id="messaging-user", user_id="messaging-user")
     old = store.get_or_create_session(source)
     old.updated_at = datetime(2026, 9, 20, 23, 30, 0)
     store._save()
@@ -117,7 +117,7 @@ def test_daily_boundary_before_four_am_uses_previous_boundary(monkeypatch, tmp_p
     fixed_now = datetime(2026, 9, 21, 3, 0, 0)
     monkeypatch.setattr(lifecycle, "_now", lambda: fixed_now)
     store = _store(tmp_path, {"mode": "daily", "idle_minutes": 999999, "at_hour": 4})
-    source = SessionSource(platform=Platform.WEIXIN, chat_id="wx-user", user_id="wx-user")
+    source = SessionSource(platform=Platform.TELEGRAM, chat_id="messaging-user", user_id="messaging-user")
     old = store.get_or_create_session(source)
     old.updated_at = datetime(2026, 9, 20, 5, 0, 0)
     store._save()
